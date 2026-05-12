@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { analyzeFileInWorker } from './visionWorkerClient'
 
 type Orientation = 'portrait' | 'landscape' | 'square'
 type LayoutMode = 'editorial' | 'bento' | 'freestack'
@@ -31,11 +32,14 @@ interface ImportantRegion {
 interface ImageAnalysis {
   dominantColors: DominantColor[]
   tags: string[]
+  subjectTag: string
+  visionEmbedding: number[]
   textureTag: string
   importantRegions: ImportantRegion[]
   detailScore: number
   brightness: number
   contrast: number
+  faceCount: number
 }
 
 interface ImageObject {
@@ -54,12 +58,15 @@ interface ImageObject {
   isHero: boolean
   locked: boolean
   tags: string[]
+  subjectTag: string
   dominantColors: DominantColor[]
   importantRegions: ImportantRegion[]
+  visionEmbedding: number[]
   textureTag: string
   detailScore: number
   brightness: number
   contrast: number
+  faceCount: number
   clusterKey?: string
 }
 
@@ -89,12 +96,24 @@ interface GradientObject {
   colors: string[]
 }
 
-type BoardObject = ImageObject | PaletteObject | GradientObject
+interface TextObject {
+  id: string
+  type: 'text'
+  content: string
+  x: number
+  y: number
+  displayWidth: number
+  displayHeight: number
+  zIndex: number
+  locked: boolean
+  fontSize: number
+}
+
+type BoardObject = ImageObject | PaletteObject | GradientObject | TextObject
 
 interface LayoutSettings {
   layoutMode: LayoutMode
   bentoGap: number
-  sortByColor: boolean
   contentAware: boolean
   showSafeRegions: boolean
   clusterMode: ClusterMode
@@ -136,6 +155,26 @@ type InteractionState =
       startY: number
       aspectRatio: number
     }
+  | {
+      kind: 'export-crop'
+      startWorldX: number
+      startWorldY: number
+      currentWorldX: number
+      currentWorldY: number
+    }
+  | {
+      kind: 'export-move'
+      startWorldX: number
+      startWorldY: number
+      region: ExportRegion
+    }
+  | {
+      kind: 'export-resize'
+      handle: ResizeHandle
+      startWorldX: number
+      startWorldY: number
+      region: ExportRegion
+    }
 
 interface ClusterLabel {
   key: string
@@ -144,13 +183,19 @@ interface ClusterLabel {
   y: number
 }
 
+interface ExportRegion {
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
 const X_GUIDES = [100, 240, 420, 620, 820, 1040]
 const Y_GUIDES = [80, 200, 360, 540, 700]
 const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
 const DEFAULT_SETTINGS: LayoutSettings = {
   layoutMode: 'editorial',
   bentoGap: 12,
-  sortByColor: false,
   contentAware: true,
   showSafeRegions: false,
   clusterMode: 'off',
@@ -316,6 +361,10 @@ function isGradientObject(object: BoardObject): object is GradientObject {
   return object.type === 'gradient'
 }
 
+function isTextObject(object: BoardObject): object is TextObject {
+  return object.type === 'text'
+}
+
 function getObjectBounds(object: BoardObject) {
   return {
     minX: object.x,
@@ -352,6 +401,24 @@ function getBoardBounds(objects: BoardObject[]) {
     ...bounds,
     width: bounds.maxX - bounds.minX,
     height: bounds.maxY - bounds.minY,
+  }
+}
+
+function normalizeRegion(region: ExportRegion): ExportRegion {
+  return {
+    minX: Math.min(region.minX, region.maxX),
+    minY: Math.min(region.minY, region.maxY),
+    maxX: Math.max(region.minX, region.maxX),
+    maxY: Math.max(region.minY, region.maxY),
+  }
+}
+
+function getRegionDimensions(region: ExportRegion) {
+  const normalized = normalizeRegion(region)
+  return {
+    ...normalized,
+    width: normalized.maxX - normalized.minX,
+    height: normalized.maxY - normalized.minY,
   }
 }
 
@@ -419,6 +486,22 @@ function inferSubjectTags(fileName: string) {
   return [...tags]
 }
 
+function buildFallbackAnalysis(fileName: string): ImageAnalysis {
+  const tags = inferSubjectTags(fileName)
+  return {
+    dominantColors: [],
+    tags,
+    subjectTag: tags[0] ?? 'misc',
+    visionEmbedding: [],
+    textureTag: 'smooth',
+    importantRegions: [],
+    detailScore: 0.3,
+    brightness: 50,
+    contrast: 25,
+    faceCount: 0,
+  }
+}
+
 async function loadImageElement(src: string) {
   const image = new Image()
   image.decoding = 'async'
@@ -427,32 +510,24 @@ async function loadImageElement(src: string) {
   return image
 }
 
-async function getImageAnalysis(src: string, width: number, height: number, fileName: string) {
+async function getHeuristicImageAnalysis(src: string, width: number, height: number, fileName: string) {
   const image = await loadImageElement(src)
   const canvas = document.createElement('canvas')
   const context = canvas.getContext('2d', { willReadFrequently: true })
   if (!context) {
-    return {
-      dominantColors: [],
-      tags: inferSubjectTags(fileName),
-      textureTag: 'smooth',
-      importantRegions: [],
-      detailScore: 0.3,
-      brightness: 50,
-      contrast: 25,
-    } satisfies ImageAnalysis
+    return buildFallbackAnalysis(fileName)
   }
 
   const longestSide = Math.max(width, height)
-  const sampleWidth = Math.max(16, Math.round((width / longestSide) * 64))
-  const sampleHeight = Math.max(16, Math.round((height / longestSide) * 64))
+  const sampleWidth = Math.max(32, Math.round((width / longestSide) * 96))
+  const sampleHeight = Math.max(32, Math.round((height / longestSide) * 96))
   canvas.width = sampleWidth
   canvas.height = sampleHeight
   context.drawImage(image, 0, 0, sampleWidth, sampleHeight)
   const { data } = context.getImageData(0, 0, sampleWidth, sampleHeight)
 
   const colorBuckets = new Map<string, { count: number; r: number; g: number; b: number }>()
-  const gridSize = 3
+  const gridSize = 4
   const gridMetrics = Array.from({ length: gridSize * gridSize }, () => ({
     detail: 0,
     saturation: 0,
@@ -461,7 +536,6 @@ async function getImageAnalysis(src: string, width: number, height: number, file
 
   let luminanceTotal = 0
   let luminanceSquared = 0
-  let saturationTotal = 0
   let detailTotal = 0
 
   for (let y = 0; y < sampleHeight; y += 1) {
@@ -473,7 +547,7 @@ async function getImageAnalysis(src: string, width: number, height: number, file
       const r = data[index]
       const g = data[index + 1]
       const b = data[index + 2]
-      const quantized = `${Math.round(r / 32)}-${Math.round(g / 32)}-${Math.round(b / 32)}`
+      const quantized = `${Math.round(r / 24)}-${Math.round(g / 24)}-${Math.round(b / 24)}`
       const bucket = colorBuckets.get(quantized)
       if (bucket) {
         bucket.count += 1
@@ -490,8 +564,6 @@ async function getImageAnalysis(src: string, width: number, height: number, file
       const saturation = maxChannel === 0 ? 0 : ((maxChannel - minChannel) / maxChannel) * 100
       luminanceTotal += luminance
       luminanceSquared += luminance ** 2
-      saturationTotal += saturation
-
       const rightIndex = x < sampleWidth - 1 ? index + 4 : index
       const downIndex = y < sampleHeight - 1 ? index + sampleWidth * 4 : index
       const horizontalContrast =
@@ -520,7 +592,7 @@ async function getImageAnalysis(src: string, width: number, height: number, file
   const contrast = Math.sqrt(Math.max(0, variance))
   const dominantColors = [...colorBuckets.values()]
     .sort((left, right) => right.count - left.count)
-    .slice(0, 5)
+    .slice(0, 8)
     .map((bucket) => {
       const r = bucket.r / bucket.count
       const g = bucket.g / bucket.count
@@ -535,7 +607,7 @@ async function getImageAnalysis(src: string, width: number, height: number, file
       }
     })
 
-  const importantRegions = gridMetrics
+  const heuristicRegions = gridMetrics
     .map((metric, index) => {
       const cellWidth = 1 / gridSize
       const cellHeight = 1 / gridSize
@@ -555,32 +627,8 @@ async function getImageAnalysis(src: string, width: number, height: number, file
       } satisfies ImportantRegion
     })
     .sort((left, right) => right.priority - left.priority)
-    .slice(0, 2)
-    .filter((region) => region.priority > 45)
-
-  const tags = inferSubjectTags(fileName)
-  const portraitFallback =
-    classifyOrientation(width, height) === 'portrait'
-      ? [
-          {
-            x: 0.16,
-            y: 0.08,
-            width: 0.68,
-            height: 0.34,
-            kind: tags.includes('portrait') ? 'face' : 'fallback',
-            priority: 120,
-          } satisfies ImportantRegion,
-        ]
-      : [
-          {
-            x: 0.2,
-            y: 0.2,
-            width: 0.6,
-            height: 0.44,
-            kind: 'subject',
-            priority: 90,
-          } satisfies ImportantRegion,
-        ]
+    .slice(0, 4)
+    .filter((region) => region.priority > 32)
 
   const detailScore = clamp((detailTotal / pixelCount) / 180, 0, 1)
   let textureTag = 'smooth'
@@ -589,15 +637,54 @@ async function getImageAnalysis(src: string, width: number, height: number, file
   else if (detailScore > 0.42) textureTag = 'organic'
   else if (contrast < 22) textureTag = 'flat'
 
+  const fallbackTags = inferSubjectTags(fileName)
+  const portraitFallback =
+    classifyOrientation(width, height) === 'portrait'
+      ? [
+          {
+            x: 0.16,
+            y: 0.08,
+            width: 0.68,
+            height: 0.34,
+            kind: fallbackTags.includes('portrait') ? 'face' : 'fallback',
+            priority: 120,
+          } satisfies ImportantRegion,
+        ]
+      : [
+          {
+            x: 0.18,
+            y: 0.16,
+            width: 0.64,
+            height: 0.48,
+            kind: 'subject',
+            priority: 88,
+          } satisfies ImportantRegion,
+        ]
+
+  const importantRegions = [...heuristicRegions, ...portraitFallback]
+    .sort((left, right) => right.priority - left.priority)
+    .slice(0, 6)
+
   return {
     dominantColors,
-    tags,
+    tags: fallbackTags,
+    subjectTag: fallbackTags[0] ?? 'misc',
+    visionEmbedding: [],
     textureTag,
-    importantRegions: [...importantRegions, ...portraitFallback],
+    importantRegions,
     detailScore: round(detailScore, 3),
     brightness: round((averageLuminance / 255) * 100, 1),
     contrast: round((contrast / 255) * 100, 1),
+    faceCount: 0,
   } satisfies ImageAnalysis
+}
+
+async function getImageAnalysis(file: File, src: string, width: number, height: number, fileName: string) {
+  try {
+    return await analyzeFileInWorker(file)
+  } catch {
+    return await getHeuristicImageAnalysis(src, width, height, fileName)
+  }
 }
 
 function getHeroWidth(image: ImageObject, variant: number) {
@@ -623,19 +710,131 @@ function getScaledSize(image: ImageObject, width: number) {
 
 function getClusterKey(image: ImageObject, mode: ClusterMode) {
   if (mode === 'off') return 'board'
-  if (mode === 'subjects') return image.tags[0] ?? 'misc'
+  if (mode === 'subjects') return image.subjectTag || image.tags[0] || 'misc'
   if (mode === 'textures') return image.textureTag || 'texture'
 
-  const firstColor = image.dominantColors[0]
-  const hueBand = firstColor ? (firstColor.h >= 180 ? 'cool' : 'warm') : 'neutral'
+  const firstColor = getAverageColorSignature(image)
+  const hueBand = firstColor.h >= 180 ? 'cool' : 'warm'
   const brightnessBand = image.brightness >= 55 ? 'bright' : 'dark'
-  return `${hueBand}-${brightnessBand}`
+  const subjectBand = image.subjectTag === 'misc' ? image.textureTag : image.subjectTag
+  return `${hueBand}-${brightnessBand}-${subjectBand}`
 }
 
-function scoreForColorSort(image: ImageObject) {
-  const first = image.dominantColors[0]
-  if (!first) return Number.MAX_SAFE_INTEGER
-  return first.h + first.l / 100 + first.s / 1000
+function getAverageColorSignature(image: ImageObject) {
+  if (image.dominantColors.length === 0) {
+    return { h: 0, s: 0, l: 50 }
+  }
+
+  let vectorX = 0
+  let vectorY = 0
+  let saturation = 0
+  let lightness = 0
+  let totalWeight = 0
+
+  image.dominantColors.forEach((color) => {
+    const weight = color.weight || 1
+    const angle = (color.h / 180) * Math.PI
+    vectorX += Math.cos(angle) * weight
+    vectorY += Math.sin(angle) * weight
+    saturation += color.s * weight
+    lightness += color.l * weight
+    totalWeight += weight
+  })
+
+  const hue = ((Math.atan2(vectorY, vectorX) * 180) / Math.PI + 360) % 360
+  return {
+    h: hue,
+    s: saturation / Math.max(1e-6, totalWeight),
+    l: lightness / Math.max(1e-6, totalWeight),
+  }
+}
+
+function seededShuffle<T>(items: T[], seed: string) {
+  const next = [...items]
+  for (let index = next.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(seededValue(`${seed}-${index}`) * (index + 1))
+    ;[next[index], next[swapIndex]] = [next[swapIndex], next[index]]
+  }
+  return next
+}
+
+function distanceBetweenVectors(left: number[], right: number[]) {
+  const length = Math.max(left.length, right.length)
+  let total = 0
+  for (let index = 0; index < length; index += 1) {
+    total += ((left[index] ?? 0) - (right[index] ?? 0)) ** 2
+  }
+  return Math.sqrt(total)
+}
+
+function averageVectors(vectors: number[][]) {
+  const length = Math.max(0, ...vectors.map((vector) => vector.length))
+  if (length === 0) return [] as number[]
+
+  const total = Array.from({ length }, () => 0)
+  vectors.forEach((vector) => {
+    for (let index = 0; index < length; index += 1) {
+      total[index] += vector[index] ?? 0
+    }
+  })
+  return total.map((value) => value / Math.max(1, vectors.length))
+}
+
+function getImageFeatureVector(image: ImageObject) {
+  const color = getAverageColorSignature(image)
+  return [
+    color.h / 360,
+    color.s / 100,
+    color.l / 100,
+    image.brightness / 100,
+    image.contrast / 100,
+    image.detailScore,
+    clamp(image.faceCount / 3, 0, 1),
+    ...image.visionEmbedding,
+  ]
+}
+
+function clusterByFreeInterpretation(images: ImageObject[], seed: number) {
+  const clusterCount = clamp(Math.round(Math.sqrt(images.length / 2)), 2, 4)
+  const seededImages = seededShuffle(images, `free-${seed}`)
+  const initialCenters = seededImages.slice(0, clusterCount).map(getImageFeatureVector)
+  const assignments = new Map<string, number>()
+  let centers = initialCenters
+
+  for (let iteration = 0; iteration < 4; iteration += 1) {
+    const grouped = Array.from({ length: clusterCount }, () => [] as ImageObject[])
+    images.forEach((image) => {
+      const vector = getImageFeatureVector(image)
+      const closestIndex = centers.reduce(
+        (bestIndex, center, index) =>
+          distanceBetweenVectors(vector, center) <
+          distanceBetweenVectors(vector, centers[bestIndex] ?? [])
+            ? index
+            : bestIndex,
+        0,
+      )
+      assignments.set(image.id, closestIndex)
+      grouped[closestIndex].push(image)
+    })
+
+    centers = grouped.map((group, index) =>
+      group.length > 0 ? averageVectors(group.map(getImageFeatureVector)) : centers[index] ?? [],
+    )
+  }
+
+  const grouped = new Map<string, ImageObject[]>()
+  images.forEach((image) => {
+    const clusterIndex = assignments.get(image.id) ?? 0
+    const average = getAverageColorSignature(image)
+    const colorBand = average.h >= 180 ? 'cool' : 'warm'
+    const tagBand = image.subjectTag !== 'misc' ? image.subjectTag : image.textureTag
+    const key = `${colorBand} ${tagBand} ${clusterIndex + 1}`
+    const next = grouped.get(key) ?? []
+    next.push(image)
+    grouped.set(key, next)
+  })
+
+  return [...grouped.entries()]
 }
 
 function getProtectedRects(image: ImageObject) {
@@ -690,28 +889,52 @@ function buildEditorialPosition(
 ) {
   const variants = [
     [
-      { x: hero.x - size.width + 44, y: hero.y + 56 },
-      { x: snapToNearestGuide(100, X_GUIDES), y: snapToNearestGuide(hero.y + 24, Y_GUIDES) },
-      { x: snapToNearestGuide(hero.x + hero.width + 32, X_GUIDES), y: 80 },
-      { x: hero.x + 44, y: hero.y + hero.height - size.height + 30 },
-      { x: hero.x - size.width * 0.24, y: 80 },
-      { x: hero.x + hero.width - size.width * 0.18, y: hero.y + hero.height - 22 },
+      { x: hero.x - size.width - 42, y: hero.y + 52 },
+      { x: snapToNearestGuide(100, X_GUIDES), y: snapToNearestGuide(hero.y - 12, Y_GUIDES) },
+      { x: snapToNearestGuide(hero.x + hero.width + 26, X_GUIDES), y: 80 },
+      { x: hero.x + 46, y: hero.y + hero.height - size.height * 0.72 },
+      { x: hero.x - size.width * 0.38, y: 80 },
+      { x: hero.x + hero.width - size.width * 0.12, y: hero.y + hero.height + 12 },
     ],
     [
-      { x: hero.x - size.width - 30, y: hero.y - 14 },
-      { x: hero.x + hero.width - size.width * 0.46, y: 80 },
-      { x: snapToNearestGuide(100, X_GUIDES), y: hero.y + 160 },
-      { x: hero.x + 48, y: hero.y + hero.height + 20 },
-      { x: snapToNearestGuide(hero.x + hero.width + 12, X_GUIDES), y: hero.y + 90 },
-      { x: snapToNearestGuide(hero.x - 20, X_GUIDES), y: hero.y + hero.height - size.height * 0.5 },
+      { x: hero.x - size.width - 56, y: hero.y - 18 },
+      { x: hero.x + hero.width - size.width * 0.58, y: 80 },
+      { x: snapToNearestGuide(100, X_GUIDES), y: hero.y + 180 },
+      { x: hero.x + 52, y: hero.y + hero.height + 26 },
+      { x: snapToNearestGuide(hero.x + hero.width + 20, X_GUIDES), y: hero.y + 82 },
+      { x: snapToNearestGuide(hero.x - 30, X_GUIDES), y: hero.y + hero.height - size.height * 0.44 },
     ],
     [
-      { x: hero.x - size.width * 0.36, y: hero.y + hero.height - size.height * 0.3 },
-      { x: hero.x + hero.width - size.width * 0.22, y: hero.y - 24 },
+      { x: hero.x - size.width * 0.44, y: hero.y + hero.height - size.height * 0.26 },
+      { x: hero.x + hero.width - size.width * 0.16, y: hero.y - 42 },
       { x: snapToNearestGuide(100, X_GUIDES), y: 80 },
-      { x: snapToNearestGuide(hero.x + 40, X_GUIDES), y: hero.y + hero.height + 34 },
-      { x: snapToNearestGuide(hero.x + hero.width + 24, X_GUIDES), y: hero.y + 156 },
-      { x: snapToNearestGuide(hero.x - size.width * 0.4, X_GUIDES), y: 540 },
+      { x: snapToNearestGuide(hero.x + 36, X_GUIDES), y: hero.y + hero.height + 38 },
+      { x: snapToNearestGuide(hero.x + hero.width + 30, X_GUIDES), y: hero.y + 148 },
+      { x: snapToNearestGuide(hero.x - size.width * 0.48, X_GUIDES), y: 540 },
+    ],
+    [
+      { x: hero.x - size.width * 0.3, y: hero.y - size.height * 0.2 },
+      { x: hero.x + hero.width + 32, y: hero.y - 16 },
+      { x: snapToNearestGuide(100, X_GUIDES), y: hero.y + 94 },
+      { x: hero.x + 28, y: hero.y + hero.height + 26 },
+      { x: hero.x + hero.width - size.width * 0.22, y: hero.y + hero.height + 18 },
+      { x: snapToNearestGuide(240, X_GUIDES), y: 80 },
+    ],
+    [
+      { x: hero.x - size.width - 30, y: hero.y + 120 },
+      { x: hero.x - size.width * 0.2, y: 80 },
+      { x: hero.x + hero.width + 18, y: 84 },
+      { x: hero.x + hero.width + 44, y: hero.y + 210 },
+      { x: hero.x + 42, y: hero.y + hero.height - size.height * 0.14 },
+      { x: snapToNearestGuide(100, X_GUIDES), y: 540 },
+    ],
+    [
+      { x: hero.x - size.width * 0.52, y: hero.y + 34 },
+      { x: hero.x + hero.width - size.width * 0.1, y: hero.y - 52 },
+      { x: hero.x - size.width - 20, y: hero.y + hero.height - size.height * 0.54 },
+      { x: hero.x + 26, y: hero.y + hero.height + 26 },
+      { x: hero.x + hero.width + 24, y: hero.y + hero.height - size.height * 0.2 },
+      { x: snapToNearestGuide(100, X_GUIDES), y: 80 },
     ],
   ]
 
@@ -725,131 +948,406 @@ function buildFreestackPosition(
   size: { width: number; height: number },
 ) {
   const positions = [
-    { x: hero.x - size.width + 74, y: hero.y + 26 },
-    { x: hero.x + hero.width - size.width * 0.15, y: hero.y - 36 },
-    { x: hero.x + 32, y: hero.y + hero.height - size.height * 0.24 },
-    { x: hero.x + hero.width - size.width * 0.34, y: hero.y + hero.height - size.height * 0.42 },
-    { x: hero.x - size.width * 0.22, y: hero.y - size.height * 0.18 },
-    { x: hero.x + hero.width + 34, y: hero.y + 178 },
+    { x: hero.x - size.width + 70, y: hero.y + 28 },
+    { x: hero.x + hero.width - size.width * 0.12, y: hero.y - 42 },
+    { x: hero.x + 30, y: hero.y + hero.height - size.height * 0.2 },
+    { x: hero.x + hero.width - size.width * 0.3, y: hero.y + hero.height - size.height * 0.46 },
+    { x: hero.x - size.width * 0.22, y: hero.y - size.height * 0.24 },
+    { x: hero.x + hero.width + 38, y: hero.y + 170 },
+    { x: hero.x - size.width * 0.48, y: hero.y + hero.height - size.height * 0.34 },
+    { x: hero.x + hero.width - size.width * 0.1, y: hero.y + hero.height + 22 },
   ]
 
   return positions[index % positions.length]
 }
 
-function buildBentoPosition(
-  index: number,
-  clusterOrigin: { x: number; y: number },
-  gap: number,
+interface BentoSlot {
+  col: number
+  row: number
+  colSpan: number
+  rowSpan: number
+}
+
+function createBentoOccupancy(columns: number) {
+  return [Array.from({ length: columns }, () => false)]
+}
+
+function getBentoColumnCount(imageCount: number) {
+  if (imageCount <= 4) return 4
+  if (imageCount <= 7) return 5
+  return 6
+}
+
+function ensureBentoRows(occupancy: boolean[][], rows: number, columns: number) {
+  while (occupancy.length < rows) {
+    occupancy.push(Array.from({ length: columns }, () => false))
+  }
+}
+
+function canPlaceBentoSlot(
+  occupancy: boolean[][],
+  slot: BentoSlot,
+  columns: number,
 ) {
-  const column = index % 3
-  const row = Math.floor(index / 3)
-  const columnOffsets = [0, 360 + gap, 720 + gap * 2]
-  const rowOffsets = [0, 260 + gap, 520 + gap * 2, 780 + gap * 3]
+  if (slot.col + slot.colSpan > columns) return false
+  ensureBentoRows(occupancy, slot.row + slot.rowSpan, columns)
+
+  for (let row = slot.row; row < slot.row + slot.rowSpan; row += 1) {
+    for (let col = slot.col; col < slot.col + slot.colSpan; col += 1) {
+      if (occupancy[row]?.[col]) return false
+    }
+  }
+
+  return true
+}
+
+function fillBentoSlot(occupancy: boolean[][], slot: BentoSlot, columns: number) {
+  ensureBentoRows(occupancy, slot.row + slot.rowSpan, columns)
+  for (let row = slot.row; row < slot.row + slot.rowSpan; row += 1) {
+    for (let col = slot.col; col < slot.col + slot.colSpan; col += 1) {
+      occupancy[row][col] = true
+    }
+  }
+}
+
+function findBentoSlot(
+  occupancy: boolean[][],
+  preferred: Omit<BentoSlot, 'col' | 'row'>,
+  columns: number,
+  startRow = 0,
+) {
+  let row = startRow
+
+  while (row < 48) {
+    for (let col = 0; col <= columns - preferred.colSpan; col += 1) {
+      const slot = { row, col, ...preferred }
+      if (canPlaceBentoSlot(occupancy, slot, columns)) return slot
+    }
+    row += 1
+  }
+
+  return { row, col: 0, ...preferred }
+}
+
+function getHeroBentoSlot(
+  orientation: Orientation,
+  columns: number,
+  seed: number,
+  imageCount: number,
+): BentoSlot {
+  const heroSpan =
+    orientation === 'portrait'
+      ? { colSpan: Math.min(2, columns - 1), rowSpan: columns <= 4 ? 3 : 4 }
+      : orientation === 'square'
+        ? { colSpan: Math.min(columns <= 4 ? 2 : 3, columns), rowSpan: columns <= 4 ? 2 : 3 }
+        : { colSpan: Math.min(columns <= 4 ? 3 : 4, columns), rowSpan: columns <= 4 ? 2 : 3 }
+  const alignRight = imageCount > 5 && seededValue(`bento-hero-side-${seed}`) > 0.5
 
   return {
-    x: clusterOrigin.x + columnOffsets[column],
-    y: clusterOrigin.y + rowOffsets[row % rowOffsets.length],
+    row: 0,
+    col: alignRight ? columns - heroSpan.colSpan : 0,
+    ...heroSpan,
   }
+}
+
+function getSupportBentoSpan(image: ImageObject, index: number, seed: number) {
+  const aspectRatio = image.width / image.height
+  if (aspectRatio < 0.82) {
+    return seededValue(`bento-span-${image.id}-${seed}-${index}`) > 0.7
+      ? { colSpan: 2, rowSpan: 3 }
+      : { colSpan: 1, rowSpan: 2 }
+  }
+
+  if (aspectRatio > 1.65) {
+    return seededValue(`bento-span-${image.id}-${seed}-${index}`) > 0.68
+      ? { colSpan: 3, rowSpan: 1 }
+      : { colSpan: 2, rowSpan: 1 }
+  }
+
+  if (aspectRatio > 1.15) {
+    return { colSpan: 2, rowSpan: 1 }
+  }
+
+  return { colSpan: 2, rowSpan: 2 }
+}
+
+function fitImageInsideSlot(
+  image: ImageObject,
+  slotWidth: number,
+  slotHeight: number,
+  minimumFill = 0.84,
+) {
+  const containScale = Math.min(slotWidth / image.width, slotHeight / image.height)
+  const scale = containScale * lerp(0.82, 1, minimumFill)
+  const width = image.width * scale
+  const height = image.height * scale
+
+  return {
+    width: round(width),
+    height: round(height),
+  }
+}
+
+function clampObjectToArea(object: ImageObject, area: ExportRegion) {
+  const dimensions = getRegionDimensions(area)
+  return {
+    ...object,
+    x: clamp(object.x, dimensions.minX, dimensions.maxX - object.displayWidth),
+    y: clamp(object.y, dimensions.minY, dimensions.maxY - object.displayHeight),
+  }
+}
+
+function varySupportSize(image: ImageObject, size: { width: number; height: number }, seed: string) {
+  const scale = lerp(0.86, 1.16, seededValue(`${seed}-scale`))
+  const width = round(size.width * scale)
+  return {
+    width,
+    height: round(width * (image.height / image.width)),
+  }
+}
+
+function applyEditorialVariation(
+  candidate: ImageObject,
+  hero: ImageObject,
+  index: number,
+  layoutMode: LayoutMode,
+  seed: number,
+) {
+  const xSpread = layoutMode === 'freestack' ? 120 : 72
+  const ySpread = layoutMode === 'freestack' ? 96 : 60
+  const overlapBias = layoutMode === 'freestack' ? 1 : 0.72
+  const deltaX = lerp(-xSpread, xSpread, seededValue(`${candidate.id}-${seed}-${index}-x`))
+  const deltaY = lerp(-ySpread, ySpread, seededValue(`${candidate.id}-${seed}-${index}-y`))
+  const heroInfluenceX =
+    candidate.x < hero.x
+      ? hero.x - candidate.displayWidth * overlapBias
+      : hero.x + hero.displayWidth - candidate.displayWidth * (1 - overlapBias)
+  const heroInfluenceY =
+    candidate.y < hero.y
+      ? hero.y - candidate.displayHeight * overlapBias
+      : hero.y + hero.displayHeight - candidate.displayHeight * (1 - overlapBias)
+  const shouldOverlap = seededValue(`${candidate.id}-${seed}-${index}-overlap`) > 0.38
+
+  const x = shouldOverlap ? lerp(candidate.x + deltaX, heroInfluenceX, 0.34) : candidate.x + deltaX
+  const y = shouldOverlap ? lerp(candidate.y + deltaY, heroInfluenceY, 0.26) : candidate.y + deltaY
+
+  return {
+    ...candidate,
+    x: round(x),
+    y: round(y),
+  }
+}
+
+function chooseClusterHero(images: ImageObject[], globalHeroId: string | undefined) {
+  return [...images].sort((left, right) => {
+    const leftScore =
+      (left.id === globalHeroId ? 1000 : 0) +
+      left.faceCount * 12 +
+      left.detailScore * 5 +
+      left.width * left.height * 0.00001
+    const rightScore =
+      (right.id === globalHeroId ? 1000 : 0) +
+      right.faceCount * 12 +
+      right.detailScore * 5 +
+      right.width * right.height * 0.00001
+    return rightScore - leftScore
+  })[0]
+}
+
+function groupImagesByClusterMode(images: ImageObject[], mode: ClusterMode, seed: number) {
+  if (mode === 'off') return [['board', images]] as Array<[string, ImageObject[]]>
+  if (mode === 'free') return clusterByFreeInterpretation(images, seed)
+
+  const grouped = new Map<string, ImageObject[]>()
+  images.forEach((image) => {
+    const key = getClusterKey(image, mode)
+    const next = grouped.get(key) ?? []
+    next.push(image)
+    grouped.set(key, next)
+  })
+
+  return [...grouped.entries()]
+}
+
+function composeBentoCluster(
+  clusterImages: ImageObject[],
+  clusterKey: string,
+  clusterOrigin: { x: number; y: number },
+  settings: LayoutSettings,
+  seed: number,
+  globalHeroId: string | undefined,
+) {
+  const localHero = chooseClusterHero(clusterImages, globalHeroId)
+  const supportImages = clusterImages.filter((image) => image.id !== localHero.id)
+  const orderedSupports = seededShuffle(supportImages, `bento-${clusterKey}-${seed}`)
+  const columnCount = getBentoColumnCount(clusterImages.length)
+  const gridWidth = columnCount * 182 + (columnCount - 1) * settings.bentoGap
+  const gap = settings.bentoGap
+  const cellWidth = (gridWidth - gap * (columnCount - 1)) / columnCount
+  const cellHeight = cellWidth * 0.82
+  const occupancy = createBentoOccupancy(columnCount)
+
+  const makeSlotRect = (slot: BentoSlot) => ({
+    x: clusterOrigin.x + slot.col * (cellWidth + gap),
+    y: clusterOrigin.y + slot.row * (cellHeight + gap),
+    width: slot.colSpan * cellWidth + gap * (slot.colSpan - 1),
+    height: slot.rowSpan * cellHeight + gap * (slot.rowSpan - 1),
+  })
+
+  const heroGridSlot = getHeroBentoSlot(localHero.orientation, columnCount, seed, clusterImages.length)
+  fillBentoSlot(occupancy, heroGridSlot, columnCount)
+  const heroSlot = makeSlotRect(heroGridSlot)
+  const heroSize = fitImageInsideSlot(localHero, heroSlot.width, heroSlot.height, 0.9)
+  const heroAlignX = heroGridSlot.col === 0 ? 0 : 1
+  const hero: ImageObject = {
+    ...localHero,
+    clusterKey,
+    isHero: localHero.id === globalHeroId,
+    x: round(heroSlot.x + (heroSlot.width - heroSize.width) * heroAlignX),
+    y: round(heroSlot.y),
+    displayWidth: heroSize.width,
+    displayHeight: heroSize.height,
+    zIndex: 999,
+  }
+
+  const composed: ImageObject[] = [hero]
+
+  orderedSupports.forEach((image, index) => {
+    const preferredSpan = getSupportBentoSpan(image, index, seed)
+    const slot = findBentoSlot(occupancy, preferredSpan, columnCount)
+    fillBentoSlot(occupancy, slot, columnCount)
+    const slotRect = makeSlotRect(slot)
+    const size = fitImageInsideSlot(image, slotRect.width, slotRect.height, image.orientation === 'portrait' ? 0.92 : 0.88)
+    const alignX = seededValue(`bento-align-${image.id}-${seed}-${index}`) > 0.5 ? 1 : 0
+    const candidate: ImageObject = {
+      ...image,
+      clusterKey,
+      isHero: false,
+      x: round(slotRect.x + (slotRect.width - size.width) * alignX),
+      y: round(slotRect.y),
+      displayWidth: size.width,
+      displayHeight: size.height,
+      zIndex: index + 1,
+    }
+    const resolved = clampObjectToArea(candidate, {
+      minX: slotRect.x,
+      minY: slotRect.y,
+      maxX: slotRect.x + slotRect.width,
+      maxY: slotRect.y + slotRect.height,
+    })
+    composed.push(resolved)
+  })
+
+  return composed
+}
+
+function composeEditorialCluster(
+  clusterImages: ImageObject[],
+  clusterKey: string,
+  clusterOrigin: { x: number; y: number },
+  layoutMode: LayoutMode,
+  contentAware: boolean,
+  seed: number,
+  globalHeroId: string | undefined,
+) {
+  const localHero = chooseClusterHero(clusterImages, globalHeroId)
+  const supportImages = clusterImages.filter((image) => image.id !== localHero.id)
+  const orderedSupports = seededShuffle(supportImages, `${layoutMode}-${clusterKey}-${seed}`)
+
+  const templateIndex = seed % 6
+  const heroVariant = seededValue(`${localHero.id}-${seed}-hero`)
+  const heroWidth = getHeroWidth(localHero, heroVariant)
+  const heroSize = getScaledSize(localHero, heroWidth)
+  const heroAnchorByTemplate = [
+    { x: clusterOrigin.x + 500, y: clusterOrigin.y + 120 },
+    { x: clusterOrigin.x + 220, y: clusterOrigin.y + 200 },
+    { x: clusterOrigin.x + 380, y: clusterOrigin.y + 80 },
+    { x: clusterOrigin.x + 560, y: clusterOrigin.y + 180 },
+    { x: clusterOrigin.x + 300, y: clusterOrigin.y + 120 },
+    { x: clusterOrigin.x + 440, y: clusterOrigin.y + 220 },
+  ][templateIndex]
+
+  const hero: ImageObject = {
+    ...localHero,
+    clusterKey,
+    isHero: localHero.id === globalHeroId,
+    x: snapToNearestGuide(heroAnchorByTemplate.x - clusterOrigin.x, X_GUIDES) + clusterOrigin.x,
+    y: snapToNearestGuide(heroAnchorByTemplate.y - clusterOrigin.y, Y_GUIDES) + clusterOrigin.y,
+    displayWidth: heroSize.width,
+    displayHeight: heroSize.height,
+    zIndex: 999,
+  }
+
+  const composed: ImageObject[] = [hero]
+  const placedImages: ImageObject[] = [hero]
+
+  orderedSupports.forEach((image, index) => {
+    const width = getSupportWidth(
+      image,
+      layoutMode,
+      seededValue(`${image.id}-${seed}-${index}-${layoutMode}`),
+    )
+    const size = varySupportSize(
+      image,
+      getScaledSize(image, width),
+      `${image.id}-${seed}-${index}-${layoutMode}`,
+    )
+    const basePosition =
+      layoutMode === 'freestack'
+        ? buildFreestackPosition(index, heroSizeToRect(hero), size)
+        : buildEditorialPosition(index, heroSizeToRect(hero), size, templateIndex)
+    const candidate: ImageObject = {
+      ...image,
+      clusterKey,
+      isHero: false,
+      x: round(basePosition.x),
+      y: round(basePosition.y),
+      displayWidth: size.width,
+      displayHeight: size.height,
+      zIndex: index + 1,
+    }
+    const varied = applyEditorialVariation(candidate, hero, index, layoutMode, seed)
+    const resolved = contentAware ? avoidProtectedRegions(varied, placedImages) : varied
+    placedImages.push(resolved)
+    composed.push(resolved)
+  })
+
+  return composed
 }
 
 function composeMoodboard(images: ImageObject[], settings: LayoutSettings, seed: number) {
   if (images.length === 0) return [] as ImageObject[]
 
-  const inputImages = [...images]
-  const heroId = inputImages.find((image) => image.isHero)?.id ?? inputImages[0]?.id
-  const sortedImages = settings.sortByColor
-    ? [...inputImages].sort((left, right) => scoreForColorSort(left) - scoreForColorSort(right))
-    : inputImages
-
-  const byCluster = new Map<string, ImageObject[]>()
-  sortedImages.forEach((image) => {
-    const clusterKey = getClusterKey(image, settings.clusterMode)
-    const next = byCluster.get(clusterKey) ?? []
-    next.push({ ...image, clusterKey })
-    byCluster.set(clusterKey, next)
+  const globalHeroId = images.find((image) => image.isHero)?.id ?? images[0]?.id
+  const grouped = groupImagesByClusterMode(images, settings.clusterMode, seed)
+  const orderedGroups = seededShuffle(grouped, `clusters-${seed}`).sort((left, right) => {
+    const leftHasHero = left[1].some((image) => image.id === globalHeroId)
+    const rightHasHero = right[1].some((image) => image.id === globalHeroId)
+    return Number(rightHasHero) - Number(leftHasHero)
   })
 
-  const clusters = [...byCluster.entries()]
   const composed: ImageObject[] = []
-  let zCounter = 1
 
-  clusters.forEach(([clusterKey, clusterImages], clusterIndex) => {
-    const clusterHero =
-      clusterImages.find((image) => image.id === heroId) ??
-      clusterImages[0] ??
-      sortedImages.find((image) => image.id === heroId) ??
-      sortedImages[0]
-
-    if (!clusterHero) return
-
+  orderedGroups.forEach(([clusterKey, clusterImages], clusterIndex) => {
     const clusterOrigin = {
       x: 60 + (clusterIndex % 2) * 1320,
       y: 60 + Math.floor(clusterIndex / 2) * 1040,
     }
-    const templateIndex = (seed + clusterIndex) % 3
-    const heroVariant = seededValue(`${clusterHero.id}-${seed}-hero`)
-    const heroWidth = getHeroWidth(clusterHero, heroVariant)
-    const heroSize = getScaledSize(clusterHero, heroWidth)
-    const heroAnchorByTemplate = [
-      { x: clusterOrigin.x + 460, y: clusterOrigin.y + 120 },
-      { x: clusterOrigin.x + 240, y: clusterOrigin.y + 200 },
-      { x: clusterOrigin.x + 420, y: clusterOrigin.y + 80 },
-    ][templateIndex]
-    const hero: ImageObject = {
-      ...clusterHero,
-      clusterKey,
-      isHero: clusterHero.id === heroId,
-      x: snapToNearestGuide(heroAnchorByTemplate.x - clusterOrigin.x, X_GUIDES) + clusterOrigin.x,
-      y: snapToNearestGuide(heroAnchorByTemplate.y - clusterOrigin.y, Y_GUIDES) + clusterOrigin.y,
-      displayWidth: heroSize.width,
-      displayHeight: heroSize.height,
-      zIndex: zCounter + 10,
-    }
+    const clusterSeed = seed + clusterIndex * 7
+    const result =
+      settings.layoutMode === 'bento'
+        ? composeBentoCluster(clusterImages, clusterKey, clusterOrigin, settings, clusterSeed, globalHeroId)
+        : composeEditorialCluster(
+            clusterImages,
+            clusterKey,
+            clusterOrigin,
+            settings.layoutMode,
+            settings.contentAware,
+            clusterSeed,
+            globalHeroId,
+          )
 
-    const placedImages: ImageObject[] = [hero]
-    composed.push(hero)
-    zCounter += 1
-
-    clusterImages
-      .filter((image) => image.id !== hero.id)
-      .forEach((image, index) => {
-        const width = getSupportWidth(image, settings.layoutMode, seededValue(`${image.id}-${seed}-${index}`))
-        const size = getScaledSize(image, width)
-        const basePosition =
-          settings.layoutMode === 'bento'
-            ? buildBentoPosition(index, clusterOrigin, settings.bentoGap)
-            : settings.layoutMode === 'freestack'
-              ? buildFreestackPosition(index, heroSizeToRect(hero), size)
-              : buildEditorialPosition(index, heroSizeToRect(hero), size, templateIndex)
-
-        const snapped = {
-          x:
-            settings.layoutMode === 'bento'
-              ? snapToNearestGuide(basePosition.x - clusterOrigin.x, X_GUIDES) + clusterOrigin.x
-              : basePosition.x,
-          y:
-            settings.layoutMode === 'bento'
-              ? snapToNearestGuide(basePosition.y - clusterOrigin.y, Y_GUIDES) + clusterOrigin.y
-              : basePosition.y,
-        }
-
-        const candidate = {
-          ...image,
-          clusterKey,
-          isHero: false,
-          x: round(snapped.x),
-          y: round(snapped.y),
-          displayWidth: size.width,
-          displayHeight: size.height,
-          zIndex: zCounter + index,
-        } satisfies ImageObject
-
-        const resolved = settings.contentAware ? avoidProtectedRegions(candidate, placedImages) : candidate
-        placedImages.push(resolved)
-        composed.push(resolved)
-      })
-
-    zCounter += clusterImages.length + 2
+    composed.push(...result)
   })
 
   return normalizeZIndices(composed)
@@ -865,20 +1363,37 @@ function heroSizeToRect(image: ImageObject) {
 }
 
 function collectPaletteBasis(images: ImageObject[]) {
-  const buckets = new Map<string, { count: number; hex: string }>()
-  images.forEach((image) => {
-    image.dominantColors.forEach((color) => {
-      const bucketKey = `${Math.round(color.h / 18)}-${Math.round(color.s / 20)}-${Math.round(color.l / 20)}`
-      const bucket = buckets.get(bucketKey)
-      if (bucket) bucket.count += color.weight
-      else buckets.set(bucketKey, { count: color.weight, hex: color.hex })
-    })
-  })
+  const samples = images.flatMap((image) =>
+    image.dominantColors.map((color) => ({
+      ...color,
+      weight: Math.max(0.01, color.weight) * Math.max(1, image.displayWidth * image.displayHeight * 0.000002),
+    })),
+  )
 
-  return [...buckets.values()]
-    .sort((left, right) => right.count - left.count)
-    .map((bucket) => bucket.hex)
-    .slice(0, 8)
+  if (samples.length === 0) return [] as string[]
+
+  const sorted = [...samples].sort((left, right) => right.weight - left.weight)
+  const palette: string[] = []
+
+  while (palette.length < 8 && sorted.length > 0) {
+    const candidate =
+      palette.length === 0
+        ? sorted.shift()
+        : sorted
+            .map((sample) => ({
+              sample,
+              score:
+                Math.min(...palette.map((color) => distanceBetweenColors(sample.hex, color))) * sample.weight,
+            }))
+            .sort((left, right) => right.score - left.score)[0]?.sample
+
+    if (!candidate) break
+    palette.push(candidate.hex)
+    const candidateIndex = sorted.findIndex((sample) => sample.hex === candidate.hex)
+    if (candidateIndex >= 0) sorted.splice(candidateIndex, 1)
+  }
+
+  return palette
 }
 
 function buildPaletteColors(images: ImageObject[], mode: PaletteMode, startColor: string) {
@@ -892,7 +1407,7 @@ function buildPaletteColors(images: ImageObject[], mode: PaletteMode, startColor
     const seedRgb = hexToRgb(seed)
     const seedHsl = rgbToHsl(seedRgb.r, seedRgb.g, seedRgb.b)
     const complement = hslToHex(seedHsl.h + 180, Math.max(seedHsl.s - 4, 18), seedHsl.l)
-    return [seed, complement, ...basis.filter((color) => color !== seed).slice(0, 3)]
+    return [seed, complement, ...basis.filter((color) => color !== seed && color !== complement).slice(0, 3)]
   }
 
   if (mode === 'contrary') {
@@ -902,12 +1417,21 @@ function buildPaletteColors(images: ImageObject[], mode: PaletteMode, startColor
     return [seed, ...(farthest.length ? farthest : ['#111111', '#f3f3f3']).slice(0, 4)]
   }
 
-  const rotated = basis.length > 0 ? [...basis.slice(1), basis[0]] : []
-  return [seed, ...rotated].slice(0, 5)
+  const randomized = seededShuffle(basis, `palette-${basis.join('-')}`)
+  return [seed, ...randomized.filter((color) => color !== seed)].slice(0, 5)
 }
 
 function buildGradientColors(images: ImageObject[], count: number, mode: PaletteMode, startColor: string) {
-  return buildPaletteColors(images, mode, startColor).slice(0, count)
+  const palette = buildPaletteColors(images, mode, startColor)
+  return [...palette]
+    .sort((left, right) => {
+      const leftRgb = hexToRgb(left)
+      const rightRgb = hexToRgb(right)
+      const leftHsl = rgbToHsl(leftRgb.r, leftRgb.g, leftRgb.b)
+      const rightHsl = rgbToHsl(rightRgb.r, rightRgb.g, rightRgb.b)
+      return leftHsl.h - rightHsl.h || leftHsl.l - rightHsl.l
+    })
+    .slice(0, count)
 }
 
 function getViewportFit(bounds: ReturnType<typeof getBoardBounds>, width: number, height: number): ViewportState {
@@ -990,13 +1514,21 @@ async function exportBoard(
   clusterLabels: ClusterLabel[],
   background: string,
   format: ExportFormat,
+  cropRegion?: {
+    minX: number
+    minY: number
+    maxX: number
+    maxY: number
+    width: number
+    height: number
+  },
 ) {
-  const bounds = getBoardBounds(objects)
+  const bounds = cropRegion ?? getBoardBounds(objects)
   const padding = 32
-  const width = Math.ceil(bounds.width + padding * 2)
-  const height = Math.ceil(bounds.height + padding * 2)
-  const offsetX = padding - bounds.minX
-  const offsetY = padding - bounds.minY
+  const width = Math.ceil(bounds.width + (cropRegion ? 0 : padding * 2))
+  const height = Math.ceil(bounds.height + (cropRegion ? 0 : padding * 2))
+  const offsetX = (cropRegion ? 0 : padding) - bounds.minX
+  const offsetY = (cropRegion ? 0 : padding) - bounds.minY
   const ordered = [...objects].sort((left, right) => left.zIndex - right.zIndex)
   const resolvedBackground = format === 'jpg' && background === 'transparent' ? '#ffffff' : background
 
@@ -1023,7 +1555,7 @@ async function exportBoard(
     const objectMarkup = ordered
       .map((object, index) => {
         if (isImageObject(object)) {
-          return `<image href="${imageMap.get(object.id)}" x="${object.x + offsetX}" y="${object.y + offsetY}" width="${object.displayWidth}" height="${object.displayHeight}" preserveAspectRatio="none" />`
+          return `<image href="${imageMap.get(object.id)}" x="${object.x + offsetX}" y="${object.y + offsetY}" width="${object.displayWidth}" height="${object.displayHeight}" preserveAspectRatio="xMidYMid meet" />`
         }
 
         if (isPaletteObject(object)) {
@@ -1035,6 +1567,17 @@ async function exportBoard(
             )
             .join('')
           return `${swatches}<text x="${object.x + offsetX}" y="${object.y + offsetY - 8}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="${background === '#111111' ? '#e5e5e5' : '#111111'}">${escapeXml(object.label)}</text>`
+        }
+
+        if (isTextObject(object)) {
+          const lines = object.content.split('\n')
+          const tspans = lines
+            .map(
+              (line, lineIndex) =>
+                `<tspan x="${object.x + offsetX}" dy="${lineIndex === 0 ? 0 : object.fontSize * 1.35}">${escapeXml(line || ' ')}</tspan>`,
+            )
+            .join('')
+          return `<text x="${object.x + offsetX}" y="${object.y + offsetY + object.fontSize}" font-size="${object.fontSize}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="${background === '#111111' ? '#ededed' : '#111111'}">${tspans}</text>`
         }
 
         return `<rect x="${object.x + offsetX}" y="${object.y + offsetY}" width="${object.displayWidth}" height="${object.displayHeight}" fill="url(#gradient-${index})" /><text x="${object.x + offsetX}" y="${object.y + offsetY + object.displayHeight + 14}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="${background === '#111111' ? '#e5e5e5' : '#111111'}">${escapeXml(object.label)}</text>`
@@ -1103,6 +1646,19 @@ async function exportBoard(
       continue
     }
 
+    if (isTextObject(object)) {
+      context.fillStyle = resolvedBackground === '#111111' ? '#ededed' : '#111111'
+      context.font = `${object.fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`
+      object.content.split('\n').forEach((line, lineIndex) => {
+        context.fillText(
+          line || ' ',
+          object.x + offsetX,
+          object.y + offsetY + object.fontSize + lineIndex * object.fontSize * 1.35,
+        )
+      })
+      continue
+    }
+
     const gradient = context.createLinearGradient(
       object.x + offsetX,
       object.y + offsetY,
@@ -1145,7 +1701,7 @@ async function buildImageObject(file: File) {
   const src = URL.createObjectURL(file)
   const image = await loadImageElement(src)
   const orientation = classifyOrientation(image.naturalWidth, image.naturalHeight)
-  const analysis = await getImageAnalysis(src, image.naturalWidth, image.naturalHeight, file.name)
+  const analysis = await getImageAnalysis(file, src, image.naturalWidth, image.naturalHeight, file.name)
 
   return {
     id: createId('img'),
@@ -1163,12 +1719,15 @@ async function buildImageObject(file: File) {
     isHero: false,
     locked: false,
     tags: analysis.tags,
+    subjectTag: analysis.subjectTag,
     dominantColors: analysis.dominantColors,
     importantRegions: analysis.importantRegions,
+    visionEmbedding: analysis.visionEmbedding,
     textureTag: analysis.textureTag,
     detailScore: analysis.detailScore,
     brightness: analysis.brightness,
     contrast: analysis.contrast,
+    faceCount: analysis.faceCount,
   } satisfies ImageObject
 }
 
@@ -1197,6 +1756,13 @@ function App() {
   const [paletteMode, setPaletteMode] = useState<PaletteMode>('random')
   const [paletteStartColor, setPaletteStartColor] = useState('#8a8a8a')
   const [gradientColorCount, setGradientColorCount] = useState(4)
+  const [editingTextId, setEditingTextId] = useState<string | null>(null)
+  const [exportRegion, setExportRegion] = useState<ExportRegion | null>(null)
+  const [isExportCropping, setIsExportCropping] = useState(false)
+  const [analysisProgress, setAnalysisProgress] = useState<{
+    total: number
+    completed: number
+  } | null>(null)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -1289,18 +1855,36 @@ function App() {
       const files = [...fileList].filter((file) => IMAGE_ACCEPT.split(',').includes(file.type))
       if (files.length === 0) return
 
-      const builtImages = await Promise.all(files.map((file) => buildImageObject(file)))
-      const existing = objectsRef.current
-      const existingImages = existing.filter(isImageObject)
-      const nonImages = existing.filter((object) => !isImageObject(object))
-      const heroAlreadyExists = existingImages.some((image) => image.isHero)
+      setAnalysisProgress({ total: files.length, completed: 0 })
+      try {
+        const builtImages = await Promise.all(
+          files.map(async (file) => {
+            const builtImage = await buildImageObject(file)
+            setAnalysisProgress((current) =>
+              current
+                ? {
+                    ...current,
+                    completed: Math.min(current.total, current.completed + 1),
+                  }
+                : current,
+            )
+            return builtImage
+          }),
+        )
+        const existing = objectsRef.current
+        const existingImages = existing.filter(isImageObject)
+        const nonImages = existing.filter((object) => !isImageObject(object))
+        const heroAlreadyExists = existingImages.some((image) => image.isHero)
 
-      const mergedImages = [...existingImages, ...builtImages].map((image, index) => ({
-        ...image,
-        isHero: heroAlreadyExists ? image.isHero : index === 0,
-      }))
-      const nextBoard = [...composeMoodboard(mergedImages, settings, shuffleSeed), ...nonImages]
-      applyBoard(nextBoard, { focus: true, selectionId: builtImages[0]?.id ?? selectionId })
+        const mergedImages = [...existingImages, ...builtImages].map((image, index) => ({
+          ...image,
+          isHero: heroAlreadyExists ? image.isHero : index === 0,
+        }))
+        const nextBoard = [...composeMoodboard(mergedImages, settings, shuffleSeed), ...nonImages]
+        applyBoard(nextBoard, { focus: true, selectionId: builtImages[0]?.id ?? selectionId })
+      } finally {
+        setAnalysisProgress(null)
+      }
     },
     [applyBoard, selectionId, settings, shuffleSeed],
   )
@@ -1312,9 +1896,21 @@ function App() {
   }
 
   const shuffleBoard = () => {
+    const images = objectsRef.current.filter(isImageObject)
+    if (images.length === 0) return
+
     const nextSeed = shuffleSeed + 1
+    const shuffledHero = seededShuffle(images, `hero-${nextSeed}`)[0]?.id ?? images[0]?.id
+    const remappedImages = images.map((image) => ({
+      ...image,
+      isHero: image.id === shuffledHero,
+    }))
+    const nonImages = objectsRef.current.filter((object) => !isImageObject(object))
     setShuffleSeed(nextSeed)
-    relayoutImages(settings, nextSeed)
+    applyBoard([...composeMoodboard(remappedImages, settings, nextSeed), ...nonImages], {
+      focus: true,
+      selectionId: shuffledHero ?? selectionId,
+    })
   }
 
   const cycleHero = () => {
@@ -1364,6 +1960,18 @@ function App() {
       const duplicate: PaletteObject = {
         ...selectedObject,
         id: createId('palette'),
+        x: selectedObject.x + 32,
+        y: selectedObject.y + 32,
+        zIndex: maxZ + 1,
+      }
+      applyBoard([...objectsRef.current, duplicate], { selectionId: duplicate.id })
+      return
+    }
+
+    if (isTextObject(selectedObject)) {
+      const duplicate: TextObject = {
+        ...selectedObject,
+        id: createId('text'),
         x: selectedObject.x + 32,
         y: selectedObject.y + 32,
         zIndex: maxZ + 1,
@@ -1441,8 +2049,13 @@ function App() {
     }
   }
 
+  const getPaletteSourceImages = () => {
+    if (selectedObject && isImageObject(selectedObject)) return [selectedObject]
+    return objectsRef.current.filter(isImageObject)
+  }
+
   const addPaletteObject = () => {
-    const images = objectsRef.current.filter(isImageObject)
+    const images = getPaletteSourceImages()
     if (images.length === 0) return
     const colors = buildPaletteColors(images, paletteMode, paletteStartColor)
     const center = clientToWorld(
@@ -1454,7 +2067,10 @@ function App() {
     const palette: PaletteObject = {
       id: createId('palette'),
       type: 'palette',
-      label: `palette_${String(objectsRef.current.filter(isPaletteObject).length + 1).padStart(2, '0')}`,
+      label:
+        images.length === 1
+          ? `${images[0]?.fileName.replace(/\.[^.]+$/, '')}_palette`
+          : `palette_${String(objectsRef.current.filter(isPaletteObject).length + 1).padStart(2, '0')}`,
       x: center.x - 180,
       y: center.y - 42,
       displayWidth: 360,
@@ -1467,7 +2083,7 @@ function App() {
   }
 
   const addGradientObject = () => {
-    const images = objectsRef.current.filter(isImageObject)
+    const images = getPaletteSourceImages()
     if (images.length === 0) return
     const colors = buildGradientColors(images, gradientColorCount, paletteMode, paletteStartColor)
     const center = clientToWorld(
@@ -1479,7 +2095,10 @@ function App() {
     const gradient: GradientObject = {
       id: createId('gradient'),
       type: 'gradient',
-      label: `gradient_${String(objectsRef.current.filter(isGradientObject).length + 1).padStart(2, '0')}.png`,
+      label:
+        images.length === 1
+          ? `${images[0]?.fileName.replace(/\.[^.]+$/, '')}_gradient.png`
+          : `gradient_${String(objectsRef.current.filter(isGradientObject).length + 1).padStart(2, '0')}.png`,
       x: center.x - 220,
       y: center.y - 40,
       displayWidth: 440,
@@ -1489,6 +2108,41 @@ function App() {
       colors,
     }
     applyBoard([...objectsRef.current, gradient], { selectionId: gradient.id })
+  }
+
+  const addTextObject = () => {
+    const center = clientToWorld(
+      (canvasRef.current?.getBoundingClientRect().left ?? 0) + (canvasRef.current?.clientWidth ?? 0) / 2,
+      (canvasRef.current?.getBoundingClientRect().top ?? 0) + (canvasRef.current?.clientHeight ?? 0) / 2,
+      canvasRef.current,
+      viewportRef.current,
+    )
+    const textObject: TextObject = {
+      id: createId('text'),
+      type: 'text',
+      content: 'new note',
+      x: center.x - 90,
+      y: center.y - 18,
+      displayWidth: 220,
+      displayHeight: 48,
+      zIndex: Math.max(0, ...objectsRef.current.map((object) => object.zIndex)) + 1,
+      locked: false,
+      fontSize: 14,
+    }
+    applyBoard([...objectsRef.current, textObject], { selectionId: textObject.id })
+    setEditingTextId(textObject.id)
+  }
+
+  const updateSelectedTextObject = (
+    updater: (textObject: TextObject) => TextObject,
+  ) => {
+    if (!selectedObject || !isTextObject(selectedObject)) return
+    applyBoard(
+      objectsRef.current.map((object) =>
+        object.id === selectedObject.id && isTextObject(object) ? updater(object) : object,
+      ),
+      { selectionId: selectedObject.id },
+    )
   }
 
   const pickStartingColor = async () => {
@@ -1507,6 +2161,11 @@ function App() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        setEditingTextId(null)
+        setIsExportCropping(false)
+        setExportRegion((current) =>
+          interaction?.kind === 'export-crop' ? null : current,
+        )
         setSelectionId(null)
         return
       }
@@ -1524,7 +2183,7 @@ function App() {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [selectionId])
+  }, [interaction, selectionId])
 
   useEffect(() => {
     if (!interaction) return
@@ -1540,6 +2199,64 @@ function App() {
       }
 
       const world = clientToWorld(event.clientX, event.clientY, canvasRef.current, viewportRef.current)
+
+      if (interaction.kind === 'export-crop') {
+        setInteraction({
+          ...interaction,
+          currentWorldX: world.x,
+          currentWorldY: world.y,
+        })
+        setExportRegion({
+          minX: interaction.startWorldX,
+          minY: interaction.startWorldY,
+          maxX: world.x,
+          maxY: world.y,
+        })
+        return
+      }
+
+      if (interaction.kind === 'export-move') {
+        const deltaX = world.x - interaction.startWorldX
+        const deltaY = world.y - interaction.startWorldY
+        setExportRegion({
+          minX: interaction.region.minX + deltaX,
+          minY: interaction.region.minY + deltaY,
+          maxX: interaction.region.maxX + deltaX,
+          maxY: interaction.region.maxY + deltaY,
+        })
+        return
+      }
+
+      if (interaction.kind === 'export-resize') {
+        const deltaX = world.x - interaction.startWorldX
+        const deltaY = world.y - interaction.startWorldY
+        const nextRegion = { ...interaction.region }
+
+        if (interaction.handle === 'nw' || interaction.handle === 'sw') nextRegion.minX += deltaX
+        else nextRegion.maxX += deltaX
+
+        if (interaction.handle === 'nw' || interaction.handle === 'ne') nextRegion.minY += deltaY
+        else nextRegion.maxY += deltaY
+
+        if (Math.abs(nextRegion.maxX - nextRegion.minX) < 40) {
+          if (interaction.handle === 'nw' || interaction.handle === 'sw') {
+            nextRegion.minX = nextRegion.maxX - 40
+          } else {
+            nextRegion.maxX = nextRegion.minX + 40
+          }
+        }
+
+        if (Math.abs(nextRegion.maxY - nextRegion.minY) < 40) {
+          if (interaction.handle === 'nw' || interaction.handle === 'ne') {
+            nextRegion.minY = nextRegion.maxY - 40
+          } else {
+            nextRegion.maxY = nextRegion.minY + 40
+          }
+        }
+
+        setExportRegion(nextRegion)
+        return
+      }
 
       if (interaction.kind === 'drag') {
         const deltaX = world.x - interaction.startWorldX
@@ -1610,6 +2327,17 @@ function App() {
               ? interaction.startY + (interaction.startHeight - nextHeight)
               : interaction.startY
 
+          if (isTextObject(object)) {
+            return {
+              ...object,
+              x: round(nextX),
+              y: round(nextY),
+              displayWidth: round(nextWidth),
+              displayHeight: round(nextHeight),
+              fontSize: round(clamp(nextHeight * 0.36, 12, 32)),
+            }
+          }
+
           return {
             ...object,
             x: round(nextX),
@@ -1621,7 +2349,17 @@ function App() {
       )
     }
 
-    const handlePointerUp = () => setInteraction(null)
+    const handlePointerUp = () => {
+      if (
+        interaction.kind === 'export-crop' ||
+        interaction.kind === 'export-move' ||
+        interaction.kind === 'export-resize'
+      ) {
+        setExportRegion((current) => (current ? normalizeRegion(current) : current))
+        setIsExportCropping(false)
+      }
+      setInteraction(null)
+    }
 
     window.addEventListener('pointermove', handlePointerMove)
     window.addEventListener('pointerup', handlePointerUp)
@@ -1634,6 +2372,26 @@ function App() {
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
+    if (isExportCropping) {
+      const world = clientToWorld(event.clientX, event.clientY, canvasRef.current, viewportRef.current)
+      const nextRegion = {
+        minX: world.x,
+        minY: world.y,
+        maxX: world.x,
+        maxY: world.y,
+      }
+      setSelectionId(null)
+      setExportRegion(nextRegion)
+      setInteraction({
+        kind: 'export-crop',
+        startWorldX: world.x,
+        startWorldY: world.y,
+        currentWorldX: world.x,
+        currentWorldY: world.y,
+      })
+      return
+    }
+    setEditingTextId(null)
     setSelectionId(null)
     setInteraction({
       kind: 'pan',
@@ -1664,6 +2422,7 @@ function App() {
 
     setShowExportPanel(false)
     setShowBackgroundPanel(false)
+    if (editingTextId && editingTextId !== object.id) setEditingTextId(null)
     setSelectionId(object.id)
     setObjects((previous) => bringToFront(previous, object.id))
     if (object.locked) return
@@ -1703,6 +2462,36 @@ function App() {
     })
   }
 
+  const handleExportRegionMoveStart = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!exportRegion) return
+    event.stopPropagation()
+    event.preventDefault()
+    const world = clientToWorld(event.clientX, event.clientY, canvasRef.current, viewportRef.current)
+    setInteraction({
+      kind: 'export-move',
+      startWorldX: world.x,
+      startWorldY: world.y,
+      region: exportRegion,
+    })
+  }
+
+  const handleExportRegionResizeStart = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    handle: ResizeHandle,
+  ) => {
+    if (!exportRegion) return
+    event.stopPropagation()
+    event.preventDefault()
+    const world = clientToWorld(event.clientX, event.clientY, canvasRef.current, viewportRef.current)
+    setInteraction({
+      kind: 'export-resize',
+      handle,
+      startWorldX: world.x,
+      startWorldY: world.y,
+      region: exportRegion,
+    })
+  }
+
   const handleBackgroundDrop = async (event: React.DragEvent<HTMLElement>) => {
     event.preventDefault()
     setDropActive(false)
@@ -1712,6 +2501,7 @@ function App() {
   const toggleTheme = () => setTheme((current) => (current === 'dark' ? 'light' : 'dark'))
 
   const boardBackground = getBoardBackground(settings)
+  const exportRegionDimensions = exportRegion ? getRegionDimensions(exportRegion) : null
 
   return (
     <main className="app-shell">
@@ -1769,13 +2559,32 @@ function App() {
             </button>
             {showExportPanel ? (
               <div className="mini-panel">
+                <button
+                  type="button"
+                  className={`mini-panel-button ${isExportCropping ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setIsExportCropping(true)
+                    setExportRegion(null)
+                  }}
+                >
+                  mark area
+                </button>
+                {exportRegionDimensions ? (
+                  <button
+                    type="button"
+                    className="mini-panel-button"
+                    onClick={() => setExportRegion(null)}
+                  >
+                    clear area
+                  </button>
+                ) : null}
                 {(['png', 'jpg', 'svg'] as ExportFormat[]).map((format) => (
                   <button
                     type="button"
                     key={format}
                     className="mini-panel-button"
                     onClick={() => {
-                      void exportBoard(objects, clusterLabels, boardBackground, format)
+                      void exportBoard(objects, clusterLabels, boardBackground, format, exportRegionDimensions ?? undefined)
                       setShowExportPanel(false)
                     }}
                   >
@@ -1888,19 +2697,6 @@ function App() {
             </label>
 
             <div className="control-block">
-              <span>sort by color</span>
-              <button
-                type="button"
-                className={`gradient-toggle ${settings.sortByColor ? 'is-active' : ''}`}
-                onClick={() =>
-                  updateSettings({ sortByColor: !settings.sortByColor }, { relayout: true, focus: false })
-                }
-              >
-                <span className="gradient-strip" />
-              </button>
-            </div>
-
-            <div className="control-block">
               <span>content aware</span>
               <label className="checkbox-row">
                 <input
@@ -1943,6 +2739,13 @@ function App() {
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="control-block">
+              <span>notes</span>
+              <button type="button" className="panel-action" onClick={addTextObject}>
+                add mono note
+              </button>
             </div>
 
             <div className="control-block">
@@ -2001,6 +2804,12 @@ function App() {
         ) : null}
       </header>
 
+      {analysisProgress ? (
+        <div className="analysis-status">
+          analyzing {analysisProgress.completed}/{analysisProgress.total}
+        </div>
+      ) : null}
+
       <section
         ref={canvasRef}
         className={`canvas-stage ${dropActive ? 'is-drop-active' : ''}`}
@@ -2031,6 +2840,28 @@ function App() {
             </div>
           ))}
 
+          {exportRegionDimensions ? (
+            <div
+              className="export-region"
+              style={{
+                left: exportRegionDimensions.minX,
+                top: exportRegionDimensions.minY,
+                width: exportRegionDimensions.width,
+                height: exportRegionDimensions.height,
+              }}
+              onPointerDown={handleExportRegionMoveStart}
+            >
+              {(['nw', 'ne', 'sw', 'se'] as ResizeHandle[]).map((handle) => (
+                <button
+                  type="button"
+                  key={`export-${handle}`}
+                  className={`resize-handle resize-${handle}`}
+                  onPointerDown={(event) => handleExportRegionResizeStart(event, handle)}
+                />
+              ))}
+            </div>
+          ) : null}
+
           {objects
             .slice()
             .sort((left, right) => left.zIndex - right.zIndex)
@@ -2050,10 +2881,14 @@ function App() {
                   className={`board-object board-object-${object.type} ${selected ? 'is-selected' : ''} ${object.locked ? 'is-locked' : ''}`}
                   style={objectStyle}
                   onPointerDown={(event) => handleObjectPointerDown(event, object)}
+                  onDoubleClick={() => {
+                    if (isTextObject(object)) setEditingTextId(object.id)
+                  }}
                 >
                   {isImageObject(object) ? (
                     <>
                       <img src={object.src} alt={object.fileName} draggable={false} />
+                      {object.isHero ? <span className="hero-chip">hero</span> : null}
                       {settings.showSafeRegions ? (
                         <div className="safe-region-layer">
                           {object.importantRegions.map((region, index) => (
@@ -2096,6 +2931,38 @@ function App() {
                     </>
                   ) : null}
 
+                  {isTextObject(object) ? (
+                    editingTextId === object.id ? (
+                      <textarea
+                        className="text-editor"
+                        value={object.content}
+                        autoFocus
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onChange={(event) =>
+                          setObjects((previous) =>
+                            previous.map((entry) =>
+                              entry.id === object.id
+                                ? {
+                                    ...entry,
+                                    content: event.target.value,
+                                    displayHeight: Math.max(
+                                      entry.displayHeight,
+                                      36 + event.target.value.split('\n').length * Math.max(18, (entry as TextObject).fontSize + 2),
+                                    ),
+                                  }
+                                : entry,
+                            ),
+                          )
+                        }
+                        onBlur={() => setEditingTextId((current) => (current === object.id ? null : current))}
+                      />
+                    ) : (
+                      <div className="text-surface" style={{ fontSize: object.fontSize }}>
+                        {object.content}
+                      </div>
+                    )
+                  ) : null}
+
                   {selected ? (
                     <>
                       {(['nw', 'ne', 'sw', 'se'] as ResizeHandle[]).map((handle) => (
@@ -2127,6 +2994,14 @@ function App() {
             <span>release to dump</span>
           </div>
         ) : null}
+
+        {analysisProgress ? (
+          <div className="analysis-overlay">
+            <span>
+              analyzing {analysisProgress.completed}/{analysisProgress.total}
+            </span>
+          </div>
+        ) : null}
       </section>
 
       {selectedObject ? (
@@ -2134,6 +3009,41 @@ function App() {
           {isImageObject(selectedObject) ? (
             <button type="button" className="selection-button" onClick={makeSelectionHero}>
               make hero
+            </button>
+          ) : null}
+          {isTextObject(selectedObject) ? (
+            <button type="button" className="selection-button" onClick={() => setEditingTextId(selectedObject.id)}>
+              edit
+            </button>
+          ) : null}
+          {isTextObject(selectedObject) ? (
+            <button
+              type="button"
+              className="selection-button"
+              onClick={() =>
+                updateSelectedTextObject((textObject) => ({
+                  ...textObject,
+                  fontSize: clamp(textObject.fontSize - 1, 12, 32),
+                  displayHeight: Math.max(40, textObject.displayHeight - 4),
+                }))
+              }
+            >
+              font -
+            </button>
+          ) : null}
+          {isTextObject(selectedObject) ? (
+            <button
+              type="button"
+              className="selection-button"
+              onClick={() =>
+                updateSelectedTextObject((textObject) => ({
+                  ...textObject,
+                  fontSize: clamp(textObject.fontSize + 1, 12, 32),
+                  displayHeight: textObject.displayHeight + 4,
+                }))
+              }
+            >
+              font +
             </button>
           ) : null}
           {(isPaletteObject(selectedObject) || isGradientObject(selectedObject)) ? (
