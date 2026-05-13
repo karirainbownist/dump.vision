@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { clearBoardDraft, restoreBoardDraft, saveBoardDraft } from './boardDraftStorage'
+import { requestLaceLayout, type BridgeLayoutModel, type LaceComposeRequest, type LaceCandidate } from './laceBridgeClient'
 import { analyzeFileInWorker } from './visionWorkerClient'
 
 type Orientation = 'portrait' | 'landscape' | 'square'
-type LayoutMode = 'editorial' | 'bento' | 'freestack'
+type LayoutMode = 'editorial' | 'bento' | 'freestack' | 'lace' | 'layoutdm'
+type BentoFlow = 'vertical' | 'horizontal'
+type BentoImageFit = 'contain' | 'cover-smart'
 type ClusterMode = 'off' | 'subjects' | 'textures' | 'free'
 type BackgroundPreset = 'white' | 'off-white' | 'black' | 'transparent' | 'custom'
 type ThemeMode = 'light' | 'dark'
@@ -114,6 +118,8 @@ type BoardObject = ImageObject | PaletteObject | GradientObject | TextObject
 interface LayoutSettings {
   layoutMode: LayoutMode
   bentoGap: number
+  bentoFlow: BentoFlow
+  bentoImageFit: BentoImageFit
   contentAware: boolean
   showSafeRegions: boolean
   clusterMode: ClusterMode
@@ -193,9 +199,16 @@ interface ExportRegion {
 const X_GUIDES = [100, 240, 420, 620, 820, 1040]
 const Y_GUIDES = [80, 200, 360, 540, 700]
 const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
+const LACE_ENDPOINT = 'http://127.0.0.1:5057/compose'
+const LACE_CLUSTER_WIDTH = 1160
+const LACE_CLUSTER_HEIGHT = 920
+const LACE_CANDIDATE_COUNT = 6
+const LACE_TIMEOUT_MS = 5000
 const DEFAULT_SETTINGS: LayoutSettings = {
   layoutMode: 'editorial',
   bentoGap: 12,
+  bentoFlow: 'vertical',
+  bentoImageFit: 'cover-smart',
   contentAware: true,
   showSafeRegions: false,
   clusterMode: 'off',
@@ -860,25 +873,38 @@ function rectsIntersect(
 }
 
 function avoidProtectedRegions(candidate: ImageObject, placed: ImageObject[]) {
-  const candidateRect = {
-    minX: candidate.x,
-    minY: candidate.y,
-    maxX: candidate.x + candidate.displayWidth,
-    maxY: candidate.y + candidate.displayHeight,
+  const staggerX = (hashString(candidate.id) % 5) * 14
+  const staggerY = (hashString(`${candidate.id}-y`) % 4) * 11
+  let nextX = candidate.x + staggerX
+  let nextY = candidate.y + staggerY
+  const maxSteps = 48
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    const candidateRect = {
+      minX: nextX,
+      minY: nextY,
+      maxX: nextX + candidate.displayWidth,
+      maxY: nextY + candidate.displayHeight,
+    }
+
+    let hit: { stepX: number; stepY: number } | null = null
+    outer: for (const placedImage of placed) {
+      for (const protectedRect of getProtectedRects(placedImage)) {
+        if (!rectsIntersect(candidateRect, protectedRect)) continue
+        hit = {
+          stepX: protectedRect.kind === 'face' ? 52 : 32,
+          stepY: protectedRect.kind === 'face' ? 22 : 14,
+        }
+        break outer
+      }
+    }
+
+    if (!hit) break
+    nextX += hit.stepX
+    nextY += hit.stepY
   }
 
-  let nextX = candidate.x
-  let nextY = candidate.y
-
-  placed.forEach((placedImage) => {
-    getProtectedRects(placedImage).forEach((protectedRect) => {
-      if (!rectsIntersect(candidateRect, protectedRect)) return
-      nextX += protectedRect.kind === 'face' ? 48 : 28
-      nextY += protectedRect.kind === 'face' ? 20 : 12
-    })
-  })
-
-  return { ...candidate, x: nextX, y: nextY }
+  return { ...candidate, x: round(nextX), y: round(nextY) }
 }
 
 function buildEditorialPosition(
@@ -1018,7 +1044,7 @@ function findBentoSlot(
 ) {
   let row = startRow
 
-  while (row < 48) {
+  while (row < 120) {
     for (let col = 0; col <= columns - preferred.colSpan; col += 1) {
       const slot = { row, col, ...preferred }
       if (canPlaceBentoSlot(occupancy, slot, columns)) return slot
@@ -1026,48 +1052,46 @@ function findBentoSlot(
     row += 1
   }
 
-  return { row, col: 0, ...preferred }
+  for (let r = 0; r < 120; r += 1) {
+    for (let col = 0; col < columns; col += 1) {
+      const slot = { row: r, col, colSpan: 1, rowSpan: 1 }
+      if (canPlaceBentoSlot(occupancy, slot, columns)) return slot
+    }
+  }
+
+  return { row: 0, col: 0, colSpan: 1, rowSpan: 1 }
 }
 
-function getHeroBentoSlot(
-  orientation: Orientation,
-  columns: number,
-  seed: number,
-  imageCount: number,
-): BentoSlot {
+function getHeroBentoSlot(orientation: Orientation, columns: number): BentoSlot {
   const heroSpan =
     orientation === 'portrait'
       ? { colSpan: Math.min(2, columns - 1), rowSpan: columns <= 4 ? 3 : 4 }
       : orientation === 'square'
         ? { colSpan: Math.min(columns <= 4 ? 2 : 3, columns), rowSpan: columns <= 4 ? 2 : 3 }
         : { colSpan: Math.min(columns <= 4 ? 3 : 4, columns), rowSpan: columns <= 4 ? 2 : 3 }
-  const alignRight = imageCount > 5 && seededValue(`bento-hero-side-${seed}`) > 0.5
 
   return {
     row: 0,
-    col: alignRight ? columns - heroSpan.colSpan : 0,
+    col: 0,
     ...heroSpan,
   }
 }
 
-function getSupportBentoSpan(image: ImageObject, index: number, seed: number) {
-  const aspectRatio = image.width / image.height
-  if (aspectRatio < 0.82) {
-    return seededValue(`bento-span-${image.id}-${seed}-${index}`) > 0.7
-      ? { colSpan: 2, rowSpan: 3 }
-      : { colSpan: 1, rowSpan: 2 }
+/** Deterministic spans from aspect ratio only (stable when bento gap changes). */
+function getSupportBentoSpan(image: ImageObject): Pick<BentoSlot, 'colSpan' | 'rowSpan'> {
+  const aspectRatio = image.width / Math.max(1, image.height)
+  if (aspectRatio < 0.78) {
+    return { colSpan: 1, rowSpan: 3 }
   }
-
-  if (aspectRatio > 1.65) {
-    return seededValue(`bento-span-${image.id}-${seed}-${index}`) > 0.68
-      ? { colSpan: 3, rowSpan: 1 }
-      : { colSpan: 2, rowSpan: 1 }
+  if (aspectRatio < 0.98) {
+    return { colSpan: 2, rowSpan: 3 }
   }
-
-  if (aspectRatio > 1.15) {
+  if (aspectRatio > 1.58) {
+    return { colSpan: 3, rowSpan: 1 }
+  }
+  if (aspectRatio > 1.12) {
     return { colSpan: 2, rowSpan: 1 }
   }
-
   return { colSpan: 2, rowSpan: 2 }
 }
 
@@ -1085,6 +1109,61 @@ function fitImageInsideSlot(
   return {
     width: round(width),
     height: round(height),
+  }
+}
+
+/** Normalized center (0–1) of salient content for bento placement inside a slot. */
+function getBentoFocalNorm(image: ImageObject): { x: number; y: number } {
+  const regions = image.importantRegions
+  if (regions.length === 0) return { x: 0.5, y: 0.5 }
+  let weightSum = 0
+  let ax = 0
+  let ay = 0
+  regions.forEach((region) => {
+    const cx = region.x + region.width / 2
+    const cy = region.y + region.height / 2
+    const kindWeight =
+      region.kind === 'face' ? 4 : region.kind === 'subject' ? 2.5 : region.kind === 'contrast' ? 1.5 : 1
+    const w = Math.max(1e-6, region.width * region.height) * kindWeight * (1 + region.priority * 0.12)
+    ax += cx * w
+    ay += cy * w
+    weightSum += w
+  })
+  return { x: ax / weightSum, y: ay / weightSum }
+}
+
+/** CSS object-position for bento smart-crop (cover) from salient regions. */
+function getBentoSmartCropObjectPosition(image: ImageObject, contentAware: boolean): string {
+  if (!contentAware || image.importantRegions.length === 0) return '50% 50%'
+  const focal = getBentoFocalNorm(image)
+  const px = clamp(focal.x * 100, 4, 96)
+  const py = clamp(focal.y * 100, 4, 96)
+  return `${round(px, 1)}% ${round(py, 1)}%`
+}
+
+/** Letterboxed fit inside slot; when content-aware, bias position so focal regions stay central. */
+function placeBentoImageInSlot(
+  image: ImageObject,
+  slotRect: { x: number; y: number; width: number; height: number },
+  contentAware: boolean,
+) {
+  const size = fitImageInsideSlot(image, slotRect.width, slotRect.height, 1)
+  const fw = size.width
+  const fh = size.height
+  const focal = getBentoFocalNorm(image)
+  let x = slotRect.x + (slotRect.width - fw) / 2
+  let y = slotRect.y + (slotRect.height - fh) / 2
+  if (contentAware && image.importantRegions.length > 0) {
+    x = slotRect.x + slotRect.width / 2 - focal.x * fw
+    y = slotRect.y + slotRect.height / 2 - focal.y * fh
+    x = clamp(x, slotRect.x, slotRect.x + slotRect.width - fw)
+    y = clamp(y, slotRect.y, slotRect.y + slotRect.height - fh)
+  }
+  return {
+    x: round(x),
+    y: round(y),
+    displayWidth: round(fw),
+    displayHeight: round(fh),
   }
 }
 
@@ -1174,12 +1253,17 @@ function composeBentoCluster(
   clusterKey: string,
   clusterOrigin: { x: number; y: number },
   settings: LayoutSettings,
-  seed: number,
+  _seed: number,
   globalHeroId: string | undefined,
 ) {
   const localHero = chooseClusterHero(clusterImages, globalHeroId)
   const supportImages = clusterImages.filter((image) => image.id !== localHero.id)
-  const orderedSupports = seededShuffle(supportImages, `bento-${clusterKey}-${seed}`)
+  const orderedSupports = [...supportImages].sort((left, right) => {
+    const areaLeft = left.width * left.height
+    const areaRight = right.width * right.height
+    if (areaRight !== areaLeft) return areaRight - areaLeft
+    return left.id.localeCompare(right.id)
+  })
   const columnCount = getBentoColumnCount(clusterImages.length)
   const gridWidth = columnCount * 182 + (columnCount - 1) * settings.bentoGap
   const gap = settings.bentoGap
@@ -1187,55 +1271,71 @@ function composeBentoCluster(
   const cellHeight = cellWidth * 0.82
   const occupancy = createBentoOccupancy(columnCount)
 
-  const makeSlotRect = (slot: BentoSlot) => ({
-    x: clusterOrigin.x + slot.col * (cellWidth + gap),
-    y: clusterOrigin.y + slot.row * (cellHeight + gap),
-    width: slot.colSpan * cellWidth + gap * (slot.colSpan - 1),
-    height: slot.rowSpan * cellHeight + gap * (slot.rowSpan - 1),
-  })
+  const makeSlotRect =
+    settings.bentoFlow === 'horizontal'
+      ? (slot: BentoSlot) => ({
+          x: clusterOrigin.x + slot.row * (cellHeight + gap),
+          y: clusterOrigin.y + slot.col * (cellWidth + gap),
+          width: slot.rowSpan * cellHeight + gap * (slot.rowSpan - 1),
+          height: slot.colSpan * cellWidth + gap * (slot.colSpan - 1),
+        })
+      : (slot: BentoSlot) => ({
+          x: clusterOrigin.x + slot.col * (cellWidth + gap),
+          y: clusterOrigin.y + slot.row * (cellHeight + gap),
+          width: slot.colSpan * cellWidth + gap * (slot.colSpan - 1),
+          height: slot.rowSpan * cellHeight + gap * (slot.rowSpan - 1),
+        })
 
-  const heroGridSlot = getHeroBentoSlot(localHero.orientation, columnCount, seed, clusterImages.length)
+  const heroGridSlot = getHeroBentoSlot(localHero.orientation, columnCount)
   fillBentoSlot(occupancy, heroGridSlot, columnCount)
   const heroSlot = makeSlotRect(heroGridSlot)
-  const heroSize = fitImageInsideSlot(localHero, heroSlot.width, heroSlot.height, 0.9)
-  const heroAlignX = heroGridSlot.col === 0 ? 0 : 1
+  const heroPlaced =
+    settings.bentoImageFit === 'cover-smart'
+      ? {
+          x: round(heroSlot.x),
+          y: round(heroSlot.y),
+          displayWidth: round(heroSlot.width),
+          displayHeight: round(heroSlot.height),
+        }
+      : placeBentoImageInSlot(localHero, heroSlot, settings.contentAware)
   const hero: ImageObject = {
     ...localHero,
     clusterKey,
     isHero: localHero.id === globalHeroId,
-    x: round(heroSlot.x + (heroSlot.width - heroSize.width) * heroAlignX),
-    y: round(heroSlot.y),
-    displayWidth: heroSize.width,
-    displayHeight: heroSize.height,
+    x: heroPlaced.x,
+    y: heroPlaced.y,
+    displayWidth: heroPlaced.displayWidth,
+    displayHeight: heroPlaced.displayHeight,
     zIndex: 999,
   }
 
   const composed: ImageObject[] = [hero]
 
   orderedSupports.forEach((image, index) => {
-    const preferredSpan = getSupportBentoSpan(image, index, seed)
+    const preferredSpan = getSupportBentoSpan(image)
     const slot = findBentoSlot(occupancy, preferredSpan, columnCount)
     fillBentoSlot(occupancy, slot, columnCount)
     const slotRect = makeSlotRect(slot)
-    const size = fitImageInsideSlot(image, slotRect.width, slotRect.height, image.orientation === 'portrait' ? 0.92 : 0.88)
-    const alignX = seededValue(`bento-align-${image.id}-${seed}-${index}`) > 0.5 ? 1 : 0
+    const placed =
+      settings.bentoImageFit === 'cover-smart'
+        ? {
+            x: round(slotRect.x),
+            y: round(slotRect.y),
+            displayWidth: round(slotRect.width),
+            displayHeight: round(slotRect.height),
+          }
+        : placeBentoImageInSlot(image, slotRect, settings.contentAware)
     const candidate: ImageObject = {
       ...image,
       clusterKey,
       isHero: false,
-      x: round(slotRect.x + (slotRect.width - size.width) * alignX),
-      y: round(slotRect.y),
-      displayWidth: size.width,
-      displayHeight: size.height,
+      x: placed.x,
+      y: placed.y,
+      displayWidth: placed.displayWidth,
+      displayHeight: placed.displayHeight,
       zIndex: index + 1,
     }
-    const resolved = clampObjectToArea(candidate, {
-      minX: slotRect.x,
-      minY: slotRect.y,
-      maxX: slotRect.x + slotRect.width,
-      maxY: slotRect.y + slotRect.height,
-    })
-    composed.push(resolved)
+    composed.push(candidate)
   })
 
   return composed
@@ -1315,7 +1415,366 @@ function composeEditorialCluster(
   return composed
 }
 
-function composeMoodboard(images: ImageObject[], settings: LayoutSettings, seed: number) {
+function snapCoordinateToGuide(value: number, guides: number[], threshold = 18) {
+  const nearest = guides.reduce(
+    (best, guide) => (Math.abs(guide - value) < Math.abs(best - value) ? guide : best),
+    guides[0] ?? value,
+  )
+  return Math.abs(nearest - value) <= threshold ? nearest : value
+}
+
+function snapRectToGuides(
+  rect: { x: number; y: number; width: number; height: number },
+  clusterOrigin: { x: number; y: number },
+) {
+  const localLeft = rect.x - clusterOrigin.x
+  const localRight = localLeft + rect.width
+  const localTop = rect.y - clusterOrigin.y
+  const localBottom = localTop + rect.height
+
+  const snappedLeft = snapCoordinateToGuide(localLeft, X_GUIDES)
+  const snappedRight = snapCoordinateToGuide(localRight, X_GUIDES)
+  const snappedTop = snapCoordinateToGuide(localTop, Y_GUIDES)
+  const snappedBottom = snapCoordinateToGuide(localBottom, Y_GUIDES)
+
+  const deltaX =
+    Math.abs(snappedLeft - localLeft) <= Math.abs(snappedRight - localRight)
+      ? snappedLeft - localLeft
+      : snappedRight - localRight
+  const deltaY =
+    Math.abs(snappedTop - localTop) <= Math.abs(snappedBottom - localBottom)
+      ? snappedTop - localTop
+      : snappedBottom - localBottom
+
+  return {
+    ...rect,
+    x: round(rect.x + deltaX),
+    y: round(rect.y + deltaY),
+  }
+}
+
+function getRectOverlapArea(
+  first: { x: number; y: number; width: number; height: number },
+  second: { x: number; y: number; width: number; height: number },
+) {
+  const overlapWidth = Math.max(
+    0,
+    Math.min(first.x + first.width, second.x + second.width) - Math.max(first.x, second.x),
+  )
+  const overlapHeight = Math.max(
+    0,
+    Math.min(first.y + first.height, second.y + second.height) - Math.max(first.y, second.y),
+  )
+  return overlapWidth * overlapHeight
+}
+
+const LACE_SUPPORT_SPREAD_GAP = 16
+
+/** Separates supports that landed on the same stack (bridge / snap / clamp). Mutates `images`. */
+function spreadLaceClusterSupports(
+  images: ImageObject[],
+  clusterHeroId: string,
+  area: ExportRegion,
+) {
+  const minOverlapArea = 1200
+  const maxRounds = Math.max(32, images.length * 12)
+
+  for (let pass = 0; pass < maxRounds; pass += 1) {
+    let moved = false
+    const supportIndices = images
+      .map((img, idx) => ({ img, idx }))
+      .filter(({ img }) => img.id !== clusterHeroId && !img.locked)
+      .map(({ idx }) => idx)
+
+    for (let i = 0; i < supportIndices.length; i += 1) {
+      for (let j = i + 1; j < supportIndices.length; j += 1) {
+        const ai = supportIndices[i]!
+        const bi = supportIndices[j]!
+        const A = images[ai]!
+        const B = images[bi]!
+        const overlap = getRectOverlapArea(
+          { x: A.x, y: A.y, width: A.displayWidth, height: A.displayHeight },
+          { x: B.x, y: B.y, width: B.displayWidth, height: B.displayHeight },
+        )
+        if (overlap < minOverlapArea) continue
+
+        const cxA = A.x + A.displayWidth / 2
+        const cyA = A.y + A.displayHeight / 2
+        const cxB = B.x + B.displayWidth / 2
+        const cyB = B.y + B.displayHeight / 2
+        let dx = cxB - cxA
+        let dy = cyB - cyA
+        const len = Math.hypot(dx, dy)
+        if (len < 1e-6) {
+          dx = (hashString(B.id) % 5 - 2) * 22
+          dy = (hashString(`${B.id}-lace-spread`) % 5 - 2) * 18
+        } else {
+          dx = (dx / len) * (LACE_SUPPORT_SPREAD_GAP + 26)
+          dy = (dy / len) * (LACE_SUPPORT_SPREAD_GAP + 20)
+        }
+
+        const pushed = { ...B, x: round(B.x + dx), y: round(B.y + dy) }
+        images[bi] = clampObjectToArea(pushed, area)
+        moved = true
+      }
+    }
+    if (!moved) break
+  }
+}
+
+function countGuideAlignedEdges(images: ImageObject[], clusterOrigin: { x: number; y: number }) {
+  let alignedEdges = 0
+  images.forEach((image) => {
+    const localLeft = image.x - clusterOrigin.x
+    const localRight = localLeft + image.displayWidth
+    const localTop = image.y - clusterOrigin.y
+    const localBottom = localTop + image.displayHeight
+    const xEdges = [localLeft, localRight]
+    const yEdges = [localTop, localBottom]
+    xEdges.forEach((edge) => {
+      if (X_GUIDES.some((guide) => Math.abs(guide - edge) <= 1)) alignedEdges += 1
+    })
+    yEdges.forEach((edge) => {
+      if (Y_GUIDES.some((guide) => Math.abs(guide - edge) <= 1)) alignedEdges += 1
+    })
+  })
+  return alignedEdges
+}
+
+function scoreLaceCandidateLayout(
+  images: ImageObject[],
+  clusterOrigin: { x: number; y: number },
+  contentAware: boolean,
+) {
+  if (images.length === 0) return -Infinity
+
+  const hero = images.find((image) => image.isHero) ?? images[0]
+  const supportAreas = images.filter((image) => !image.isHero).map((image) => image.displayWidth * image.displayHeight)
+  const averageSupportArea =
+    supportAreas.reduce((total, area) => total + area, 0) / Math.max(1, supportAreas.length)
+  const heroArea = hero.displayWidth * hero.displayHeight
+  const heroProminenceScore = clamp(heroArea / Math.max(1, averageSupportArea), 0, 4) * 28
+
+  let overlapArea = 0
+  let protectedPenalty = 0
+  images.forEach((image, index) => {
+    const rect = {
+      x: image.x,
+      y: image.y,
+      width: image.displayWidth,
+      height: image.displayHeight,
+    }
+    images.slice(index + 1).forEach((other) => {
+      overlapArea += getRectOverlapArea(rect, {
+        x: other.x,
+        y: other.y,
+        width: other.displayWidth,
+        height: other.displayHeight,
+      })
+    })
+
+    if (contentAware) {
+      images
+        .filter((other) => other.id !== image.id)
+        .forEach((other) => {
+          getProtectedRects(other).forEach((protectedRect) => {
+            protectedPenalty += getRectOverlapArea(rect, {
+              x: protectedRect.minX,
+              y: protectedRect.minY,
+              width: protectedRect.maxX - protectedRect.minX,
+              height: protectedRect.maxY - protectedRect.minY,
+            })
+          })
+        })
+    }
+  })
+
+  const bounds = getBoardBounds(images)
+  const targetArea = LACE_CLUSTER_WIDTH * LACE_CLUSTER_HEIGHT
+  const coverage = (bounds.width * bounds.height) / Math.max(1, targetArea)
+  const coverageScore = 120 - Math.abs(coverage - 0.58) * 180
+  const overlapScore = 90 - Math.abs(overlapArea / Math.max(1, targetArea) - 0.035) * 720
+  const guideScore = countGuideAlignedEdges(images, clusterOrigin) * 8
+
+  return heroProminenceScore + coverageScore + overlapScore + guideScore - protectedPenalty / 4200
+}
+
+function buildBridgeLayoutRequest(
+  model: BridgeLayoutModel,
+  clusterImages: ImageObject[],
+  clusterKey: string,
+  settings: LayoutSettings,
+  seed: number,
+  globalHeroId: string | undefined,
+): LaceComposeRequest {
+  return {
+    model,
+    seed,
+    clusterKey,
+    candidateCount: LACE_CANDIDATE_COUNT,
+    area: {
+      width: LACE_CLUSTER_WIDTH,
+      height: LACE_CLUSTER_HEIGHT,
+    },
+    guides: {
+      x: X_GUIDES,
+      y: Y_GUIDES,
+    },
+    settings: {
+      contentAware: settings.contentAware,
+      mode: model,
+    },
+    elements: clusterImages.map((image) => ({
+      id: image.id,
+      role: image.id === globalHeroId ? 'hero' : 'support',
+      orientation: image.orientation,
+      aspectRatio: image.width / Math.max(1, image.height),
+      naturalWidth: image.width,
+      naturalHeight: image.height,
+      tags: image.tags,
+      subjectTag: image.subjectTag,
+      detailScore: image.detailScore,
+      brightness: image.brightness,
+      contrast: image.contrast,
+      faceCount: image.faceCount,
+      locked: image.locked,
+      clusterKey: image.clusterKey,
+      currentBox: {
+        x: image.x,
+        y: image.y,
+        width: image.displayWidth,
+        height: image.displayHeight,
+      },
+      importantRegions: image.importantRegions,
+    })),
+  }
+}
+
+async function composeBridgeLayoutCluster(
+  bridgeModel: BridgeLayoutModel,
+  clusterImages: ImageObject[],
+  clusterKey: string,
+  clusterOrigin: { x: number; y: number },
+  settings: LayoutSettings,
+  seed: number,
+  globalHeroId: string | undefined,
+) {
+  const fallback = () =>
+    composeEditorialCluster(
+      clusterImages,
+      clusterKey,
+      clusterOrigin,
+      'editorial',
+      settings.contentAware,
+      seed,
+      globalHeroId,
+    )
+
+  try {
+    const response = await requestLaceLayout(
+      LACE_ENDPOINT,
+      buildBridgeLayoutRequest(bridgeModel, clusterImages, clusterKey, settings, seed, globalHeroId),
+      LACE_TIMEOUT_MS,
+    )
+
+    const candidates: LaceCandidate[] =
+      response.candidates && response.candidates.length > 0
+        ? response.candidates
+        : response.boxes
+          ? [{ boxes: response.boxes }]
+          : []
+
+    if (candidates.length === 0) return fallback()
+
+    const localHero = chooseClusterHero(clusterImages, globalHeroId)
+    const evaluation = candidates
+      .map((candidate) => {
+        const boxMap = new Map(candidate.boxes.map((box) => [box.id, box]))
+        const heroFirst = [
+          localHero,
+          ...clusterImages.filter((image) => image.id !== localHero.id),
+        ]
+
+        const composed: ImageObject[] = []
+        heroFirst.forEach((image, index) => {
+          const predictedBox = boxMap.get(image.id)
+          const fallbackWidth =
+            image.id === localHero.id
+              ? getHeroWidth(image, seededValue(`${image.id}-${seed}-lace-hero`))
+              : getSupportWidth(image, 'editorial', seededValue(`${image.id}-${seed}-${index}-lace-support`))
+          const fallbackSize = getScaledSize(image, fallbackWidth)
+          const rawRect = predictedBox
+            ? {
+                x: clusterOrigin.x + predictedBox.x,
+                y: clusterOrigin.y + predictedBox.y,
+                width: predictedBox.width,
+                height: predictedBox.height,
+              }
+            : {
+                x: clusterOrigin.x + 120 + index * 28,
+                y: clusterOrigin.y + 120 + index * 20,
+                width: fallbackSize.width,
+                height: fallbackSize.height,
+              }
+          const snappedRect = snapRectToGuides(rawRect, clusterOrigin)
+          const size = fitImageInsideSlot(
+            image,
+            snappedRect.width,
+            snappedRect.height,
+            image.id === localHero.id ? 0.96 : image.orientation === 'portrait' ? 0.92 : 0.88,
+          )
+          let candidateImage: ImageObject = {
+            ...image,
+            clusterKey,
+            isHero: image.id === globalHeroId,
+            x: round(snappedRect.x + (snappedRect.width - size.width) / 2),
+            y: round(snappedRect.y + (snappedRect.height - size.height) / 2),
+            displayWidth: size.width,
+            displayHeight: size.height,
+            zIndex: image.id === localHero.id ? 999 : index + 1,
+          }
+          if (settings.contentAware) {
+            // Important regions on supports are normalized to each image; once placed, they
+            // intersect sibling supports and trigger the same escape vector for every card.
+            // Only the cluster hero (always composed[0]) should act as a face/subject shield.
+            const shieldTargets =
+              image.id === localHero.id ? [] : composed.length > 0 ? [composed[0]!] : []
+            candidateImage = avoidProtectedRegions(candidateImage, shieldTargets)
+          }
+          candidateImage = clampObjectToArea(candidateImage, {
+            minX: clusterOrigin.x,
+            minY: clusterOrigin.y,
+            maxX: clusterOrigin.x + LACE_CLUSTER_WIDTH,
+            maxY: clusterOrigin.y + LACE_CLUSTER_HEIGHT,
+          })
+          composed.push(candidateImage)
+        })
+
+        const laceClusterArea = {
+          minX: clusterOrigin.x,
+          minY: clusterOrigin.y,
+          maxX: clusterOrigin.x + LACE_CLUSTER_WIDTH,
+          maxY: clusterOrigin.y + LACE_CLUSTER_HEIGHT,
+        }
+        spreadLaceClusterSupports(composed, localHero.id, laceClusterArea)
+
+        const score =
+          (candidate.score ?? 0) + scoreLaceCandidateLayout(composed, clusterOrigin, settings.contentAware)
+        return { score, images: composed }
+      })
+      .sort((left, right) => right.score - left.score)
+
+    return evaluation[0]?.images ?? fallback()
+  } catch (error) {
+    console.warn(
+      `Falling back to the built-in composer because the ${bridgeModel.toUpperCase()} bridge was unavailable.`,
+      error,
+    )
+    return fallback()
+  }
+}
+
+function composeMoodboardSync(images: ImageObject[], settings: LayoutSettings, seed: number) {
   if (images.length === 0) return [] as ImageObject[]
 
   const globalHeroId = images.find((image) => image.isHero)?.id ?? images[0]?.id
@@ -1351,6 +1810,42 @@ function composeMoodboard(images: ImageObject[], settings: LayoutSettings, seed:
   })
 
   return normalizeZIndices(composed)
+}
+
+async function composeMoodboard(images: ImageObject[], settings: LayoutSettings, seed: number) {
+  if (settings.layoutMode !== 'lace' && settings.layoutMode !== 'layoutdm')
+    return composeMoodboardSync(images, settings, seed)
+  if (images.length === 0) return [] as ImageObject[]
+
+  const globalHeroId = images.find((image) => image.isHero)?.id ?? images[0]?.id
+  const grouped = groupImagesByClusterMode(images, settings.clusterMode, seed)
+  const orderedGroups = seededShuffle(grouped, `clusters-${seed}`).sort((left, right) => {
+    const leftHasHero = left[1].some((image) => image.id === globalHeroId)
+    const rightHasHero = right[1].some((image) => image.id === globalHeroId)
+    return Number(rightHasHero) - Number(leftHasHero)
+  })
+
+  const groups = await Promise.all(
+    orderedGroups.map(async ([clusterKey, clusterImages], clusterIndex) => {
+      const clusterOrigin = {
+        x: 60 + (clusterIndex % 2) * 1320,
+        y: 60 + Math.floor(clusterIndex / 2) * 1040,
+      }
+      const clusterSeed = seed + clusterIndex * 7
+      const bridgeModel: BridgeLayoutModel = settings.layoutMode === 'layoutdm' ? 'layoutdm' : 'lace'
+      return await composeBridgeLayoutCluster(
+        bridgeModel,
+        clusterImages,
+        clusterKey,
+        clusterOrigin,
+        settings,
+        clusterSeed,
+        globalHeroId,
+      )
+    }),
+  )
+
+  return normalizeZIndices(groups.flat())
 }
 
 function heroSizeToRect(image: ImageObject) {
@@ -1739,6 +2234,7 @@ function App() {
   const canvasRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const colorPickerRef = useRef<HTMLInputElement | null>(null)
+  const saveDraftTimerRef = useRef<number | null>(null)
   const viewportRef = useRef<ViewportState>({ x: 0, y: 0, zoom: 1 })
   const objectsRef = useRef<BoardObject[]>([])
 
@@ -1759,10 +2255,52 @@ function App() {
   const [editingTextId, setEditingTextId] = useState<string | null>(null)
   const [exportRegion, setExportRegion] = useState<ExportRegion | null>(null)
   const [isExportCropping, setIsExportCropping] = useState(false)
+  const [draftReady, setDraftReady] = useState(false)
+  const [isAiComposing, setIsAiComposing] = useState(false)
   const [analysisProgress, setAnalysisProgress] = useState<{
     total: number
     completed: number
   } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+
+    void (async () => {
+      try {
+        const restored = await restoreBoardDraft()
+        if (!restored) return
+
+        const normalized = normalizeZIndices(restored.objects)
+        if (cancelled) {
+          normalized.filter(isImageObject).forEach((object) => {
+            URL.revokeObjectURL(object.src)
+          })
+          return
+        }
+
+        setObjects(normalized)
+        setSettings({ ...DEFAULT_SETTINGS, ...restored.settings })
+        setViewport(restored.viewport)
+        setSelectionId(
+          restored.selectionId && normalized.some((object) => object.id === restored.selectionId)
+            ? restored.selectionId
+            : null,
+        )
+        setShuffleSeed(restored.shuffleSeed)
+        setPaletteMode(restored.paletteMode)
+        setPaletteStartColor(restored.paletteStartColor)
+        setGradientColorCount(restored.gradientColorCount)
+      } catch (error) {
+        console.error('Failed to restore local board draft.', error)
+      } finally {
+        if (!cancelled) setDraftReady(true)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -1779,12 +2317,66 @@ function App() {
 
   useEffect(() => {
     return () => {
+      if (saveDraftTimerRef.current !== null) window.clearTimeout(saveDraftTimerRef.current)
       const imageSources = new Set(
         objectsRef.current.filter(isImageObject).map((object) => object.src),
       )
       imageSources.forEach((source) => URL.revokeObjectURL(source))
     }
   }, [])
+
+  useEffect(() => {
+    if (!draftReady || analysisProgress) return
+
+    if (saveDraftTimerRef.current !== null) {
+      window.clearTimeout(saveDraftTimerRef.current)
+      saveDraftTimerRef.current = null
+    }
+
+    saveDraftTimerRef.current = window.setTimeout(() => {
+      const persistDraft = async () => {
+        try {
+          if (objectsRef.current.length === 0) {
+            await clearBoardDraft()
+            return
+          }
+
+          await saveBoardDraft({
+            objects: objectsRef.current,
+            settings,
+            viewport: viewportRef.current,
+            selectionId,
+            shuffleSeed,
+            paletteMode,
+            paletteStartColor,
+            gradientColorCount,
+          })
+        } catch (error) {
+          console.error('Failed to save local board draft.', error)
+        }
+      }
+
+      void persistDraft()
+    }, 700)
+
+    return () => {
+      if (saveDraftTimerRef.current !== null) {
+        window.clearTimeout(saveDraftTimerRef.current)
+        saveDraftTimerRef.current = null
+      }
+    }
+  }, [
+    analysisProgress,
+    draftReady,
+    gradientColorCount,
+    objects,
+    paletteMode,
+    paletteStartColor,
+    selectionId,
+    settings,
+    shuffleSeed,
+    viewport,
+  ])
 
   const imageObjects = useMemo(() => objects.filter(isImageObject), [objects])
   const selectedObject = useMemo(
@@ -1795,6 +2387,16 @@ function App() {
     () => deriveClusterLabels(imageObjects, settings.clusterMode),
     [imageObjects, settings.clusterMode],
   )
+
+  const composeImageLayout = useCallback(async (images: ImageObject[], nextSettings: LayoutSettings, nextSeed: number) => {
+    const shouldShowAiStatus = nextSettings.layoutMode === 'lace' || nextSettings.layoutMode === 'layoutdm'
+    if (shouldShowAiStatus) setIsAiComposing(true)
+    try {
+      return await composeMoodboard(images, nextSettings, nextSeed)
+    } finally {
+      if (shouldShowAiStatus) setIsAiComposing(false)
+    }
+  }, [])
 
   const focusBoard = useCallback((nextObjects: BoardObject[]) => {
     const element = canvasRef.current
@@ -1815,17 +2417,17 @@ function App() {
   )
 
   const relayoutImages = useCallback(
-    (nextSettings: LayoutSettings, nextSeed: number, selectionOverride?: string | null, focus = true) => {
+    async (nextSettings: LayoutSettings, nextSeed: number, selectionOverride?: string | null, focus = true) => {
       const currentObjects = objectsRef.current
       const images = currentObjects.filter(isImageObject)
       const nonImages = currentObjects.filter((object) => !isImageObject(object))
-      const relaid = composeMoodboard(images, nextSettings, nextSeed)
+      const relaid = await composeImageLayout(images, nextSettings, nextSeed)
       applyBoard([...relaid, ...nonImages], {
         focus,
         selectionId: selectionOverride ?? selectionId,
       })
     },
-    [applyBoard, selectionId],
+    [applyBoard, composeImageLayout, selectionId],
   )
 
   const updateSettings = useCallback(
@@ -1836,7 +2438,7 @@ function App() {
       const nextSettings = { ...settings, ...partial }
       setSettings(nextSettings)
       if (options?.relayout ?? false) {
-        relayoutImages(nextSettings, options?.seed ?? shuffleSeed, undefined, options?.focus ?? true)
+        void relayoutImages(nextSettings, options?.seed ?? shuffleSeed, undefined, options?.focus ?? true)
       }
     },
     [relayoutImages, settings, shuffleSeed],
@@ -1880,22 +2482,23 @@ function App() {
           ...image,
           isHero: heroAlreadyExists ? image.isHero : index === 0,
         }))
-        const nextBoard = [...composeMoodboard(mergedImages, settings, shuffleSeed), ...nonImages]
+        const nextBoard = [...(await composeImageLayout(mergedImages, settings, shuffleSeed)), ...nonImages]
         applyBoard(nextBoard, { focus: true, selectionId: builtImages[0]?.id ?? selectionId })
       } finally {
         setAnalysisProgress(null)
       }
     },
-    [applyBoard, selectionId, settings, shuffleSeed],
+    [applyBoard, composeImageLayout, selectionId, settings, shuffleSeed],
   )
 
   const clearBoard = () => {
     revokeAllImageUrls(objectsRef.current)
+    void clearBoardDraft()
     setObjects([])
     setSelectionId(null)
   }
 
-  const shuffleBoard = () => {
+  const shuffleBoard = async () => {
     const images = objectsRef.current.filter(isImageObject)
     if (images.length === 0) return
 
@@ -1907,13 +2510,13 @@ function App() {
     }))
     const nonImages = objectsRef.current.filter((object) => !isImageObject(object))
     setShuffleSeed(nextSeed)
-    applyBoard([...composeMoodboard(remappedImages, settings, nextSeed), ...nonImages], {
+    applyBoard([...(await composeImageLayout(remappedImages, settings, nextSeed)), ...nonImages], {
       focus: true,
       selectionId: shuffledHero ?? selectionId,
     })
   }
 
-  const cycleHero = () => {
+  const cycleHero = async () => {
     const images = objectsRef.current.filter(isImageObject)
     if (images.length <= 1) return
 
@@ -1921,19 +2524,19 @@ function App() {
     const nextHeroId = images[(currentHeroIndex + 1) % images.length]?.id ?? images[0]?.id
     const nextImages = images.map((image) => ({ ...image, isHero: image.id === nextHeroId }))
     const nonImages = objectsRef.current.filter((object) => !isImageObject(object))
-    const nextBoard = [...composeMoodboard(nextImages, settings, shuffleSeed + 1), ...nonImages]
+    const nextBoard = [...(await composeImageLayout(nextImages, settings, shuffleSeed + 1)), ...nonImages]
     setShuffleSeed((seed) => seed + 1)
     applyBoard(nextBoard, { focus: true, selectionId: nextHeroId })
   }
 
-  const makeSelectionHero = () => {
+  const makeSelectionHero = async () => {
     if (!selectedObject || !isImageObject(selectedObject)) return
     const images = objectsRef.current.filter(isImageObject).map((image) => ({
       ...image,
       isHero: image.id === selectedObject.id,
     }))
     const nonImages = objectsRef.current.filter((object) => !isImageObject(object))
-    applyBoard([...composeMoodboard(images, settings, shuffleSeed), ...nonImages], {
+    applyBoard([...(await composeImageLayout(images, settings, shuffleSeed)), ...nonImages], {
       focus: true,
       selectionId: selectedObject.id,
     })
@@ -1991,18 +2594,23 @@ function App() {
     applyBoard([...objectsRef.current, duplicate], { selectionId: duplicate.id })
   }
 
-  const deleteSelection = () => {
+  const deleteSelection = useCallback(async () => {
     if (!selectedObject) return
 
     const nextObjects = objectsRef.current.filter((object) => object.id !== selectedObject.id)
-    if (isImageObject(selectedObject)) URL.revokeObjectURL(selectedObject.src)
+    if (
+      isImageObject(selectedObject) &&
+      !nextObjects.some((object) => isImageObject(object) && object.src === selectedObject.src)
+    ) {
+      URL.revokeObjectURL(selectedObject.src)
+    }
 
     if (isImageObject(selectedObject) && selectedObject.isHero) {
       const images = nextObjects.filter(isImageObject)
       if (images.length > 0) {
         const promotedImages = images.map((image, index) => ({ ...image, isHero: index === 0 }))
         const nonImages = nextObjects.filter((object) => !isImageObject(object))
-        applyBoard([...composeMoodboard(promotedImages, settings, shuffleSeed), ...nonImages], {
+        applyBoard([...(await composeImageLayout(promotedImages, settings, shuffleSeed)), ...nonImages], {
           selectionId: null,
         })
         return
@@ -2010,7 +2618,7 @@ function App() {
     }
 
     applyBoard(nextObjects, { selectionId: null })
-  }
+  }, [applyBoard, composeImageLayout, selectedObject, settings, shuffleSeed])
 
   const setLockedOnSelection = () => {
     if (!selectedObject) return
@@ -2177,13 +2785,13 @@ function App() {
         !(event.target instanceof HTMLTextAreaElement)
       ) {
         event.preventDefault()
-        deleteSelection()
+        void deleteSelection()
       }
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [interaction, selectionId])
+  }, [deleteSelection, interaction, selectionId])
 
   useEffect(() => {
     if (!interaction) return
@@ -2532,7 +3140,7 @@ function App() {
           <button
             type="button"
             className="toolbar-button"
-            onClick={shuffleBoard}
+            onClick={() => void shuffleBoard()}
             disabled={imageObjects.length === 0}
           >
             shuffle
@@ -2540,7 +3148,7 @@ function App() {
           <button
             type="button"
             className="toolbar-button"
-            onClick={cycleHero}
+            onClick={() => void cycleHero()}
             disabled={imageObjects.length < 2}
           >
             hero
@@ -2668,7 +3276,7 @@ function App() {
             </div>
 
             <div className="segment-row">
-              {(['editorial', 'bento', 'freestack'] as LayoutMode[]).map((mode) => (
+              {(['editorial', 'bento', 'freestack', 'lace', 'layoutdm'] as LayoutMode[]).map((mode) => (
                 <button
                   type="button"
                   key={mode}
@@ -2679,6 +3287,23 @@ function App() {
                 </button>
               ))}
             </div>
+            {settings.layoutMode === 'lace' ? (
+              <p className="panel-hint">
+                tries the local upstream LACE runtime first, then falls back to the built-in bridge composer if
+                checkpoints or python deps are missing
+              </p>
+            ) : null}
+            {settings.layoutMode === 'layoutdm' ? (
+              <p className="panel-hint">
+                LayoutDM (CVPR 2023): Rico-style surrogate via the same local bridge. Run the bridge with{' '}
+                <code>LAYOUTDM_SMOKE=1</code> to route through <code>scripts/layoutdm_sample.py</code> (subprocess).
+                Full diffusion: wire{' '}
+                <a href="https://github.com/CyberAgentAILab/layout-dm" target="_blank" rel="noreferrer">
+                  layout-dm
+                </a>{' '}
+                in that script (<code>LAYOUTDM_FULL=1</code>) and see <code>layoutdm_upstream_adapter.py</code>.
+              </p>
+            ) : null}
 
             <label className="control-block">
               <span>bento gap {settings.bentoGap}px</span>
@@ -2695,6 +3320,53 @@ function App() {
                 }
               />
             </label>
+
+            {settings.layoutMode === 'bento' ? (
+              <div className="control-block">
+                <span>bento flow</span>
+                <div className="segment-row">
+                  {(['vertical', 'horizontal'] as const).map((flow) => (
+                    <button
+                      type="button"
+                      key={flow}
+                      className={`segment-button ${settings.bentoFlow === flow ? 'is-active' : ''}`}
+                      onClick={() => updateSettings({ bentoFlow: flow }, { relayout: true, focus: false })}
+                    >
+                      {flow}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {settings.layoutMode === 'bento' ? (
+              <div className="control-block">
+                <span>bento tiles</span>
+                <div className="segment-row">
+                  {(
+                    [
+                      { value: 'contain' as const, label: 'letterbox' },
+                      { value: 'cover-smart' as const, label: 'smart crop' },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      type="button"
+                      key={option.value}
+                      className={`segment-button ${settings.bentoImageFit === option.value ? 'is-active' : ''}`}
+                      onClick={() =>
+                        updateSettings({ bentoImageFit: option.value }, { relayout: true, focus: false })
+                      }
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="panel-hint">
+                  smart crop fills each cell (no gaps). content aware steers the crop toward safe regions when they
+                  exist; letterbox keeps the full image inside the cell.
+                </p>
+              </div>
+            ) : null}
 
             <div className="control-block">
               <span>content aware</span>
@@ -2795,7 +3467,7 @@ function App() {
               className="panel-reset"
               onClick={() => {
                 setSettings(DEFAULT_SETTINGS)
-                relayoutImages(DEFAULT_SETTINGS, shuffleSeed, selectionId, false)
+                void relayoutImages(DEFAULT_SETTINGS, shuffleSeed, selectionId, false)
               }}
             >
               reset
@@ -2804,6 +3476,11 @@ function App() {
         ) : null}
       </header>
 
+      {isAiComposing ? (
+        <div className="analysis-status">
+          composing with {settings.layoutMode === 'layoutdm' ? 'layoutdm' : 'lace'}
+        </div>
+      ) : null}
       {analysisProgress ? (
         <div className="analysis-status">
           analyzing {analysisProgress.completed}/{analysisProgress.total}
@@ -2887,7 +3564,25 @@ function App() {
                 >
                   {isImageObject(object) ? (
                     <>
-                      <img src={object.src} alt={object.fileName} draggable={false} />
+                      <img
+                        src={object.src}
+                        alt={object.fileName}
+                        draggable={false}
+                        className={
+                          settings.layoutMode === 'bento'
+                            ? settings.bentoImageFit === 'contain'
+                              ? 'is-bento-contain'
+                              : 'is-bento-smart-crop'
+                            : undefined
+                        }
+                        style={
+                          settings.layoutMode === 'bento' && settings.bentoImageFit === 'cover-smart'
+                            ? {
+                                objectPosition: getBentoSmartCropObjectPosition(object, settings.contentAware),
+                              }
+                            : undefined
+                        }
+                      />
                       {object.isHero ? <span className="hero-chip">hero</span> : null}
                       {settings.showSafeRegions ? (
                         <div className="safe-region-layer">
@@ -3002,12 +3697,17 @@ function App() {
             </span>
           </div>
         ) : null}
+        {isAiComposing ? (
+          <div className="analysis-overlay">
+            <span>composing with {settings.layoutMode === 'layoutdm' ? 'layoutdm' : 'lace'}</span>
+          </div>
+        ) : null}
       </section>
 
       {selectedObject ? (
         <aside className="selection-actions">
           {isImageObject(selectedObject) ? (
-            <button type="button" className="selection-button" onClick={makeSelectionHero}>
+            <button type="button" className="selection-button" onClick={() => void makeSelectionHero()}>
               make hero
             </button>
           ) : null}
@@ -3054,7 +3754,7 @@ function App() {
           <button type="button" className="selection-button" onClick={duplicateSelection}>
             duplicate
           </button>
-          <button type="button" className="selection-button" onClick={deleteSelection}>
+          <button type="button" className="selection-button" onClick={() => void deleteSelection()}>
             delete
           </button>
           <button

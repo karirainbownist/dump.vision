@@ -212,6 +212,12 @@ button {
   font-size: 12px;
 }
 
+.panel-hint {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 .more-panel-header {
   display: flex;
   align-items: center;
@@ -416,6 +422,14 @@ select {
 .board-object-image img {
   object-fit: cover;
   pointer-events: none;
+}
+
+.board-object-image img.is-bento-contain {
+  object-fit: contain;
+}
+
+.board-object-image img.is-bento-smart-crop {
+  object-fit: cover;
 }
 
 .board-object.is-selected {

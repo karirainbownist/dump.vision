@@ -477,9 +477,9 @@ async function analyzeFile(file: File) {
   else if (contrast < 22) textureTag = 'flat'
 
   const fallbackTags = inferSubjectTags(file.name)
-  let tags = fallbackTags
-  let subjectTag = fallbackTags[0] ?? 'misc'
-  let visionEmbedding: number[] = []
+  let tags: string[]
+  let subjectTag: string
+  let visionEmbedding: number[]
   let faceCount = 0
   let detectedFaceRegions: ImportantRegion[] = []
 

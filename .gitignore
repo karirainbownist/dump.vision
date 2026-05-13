@@ -12,6 +12,10 @@ dist
 dist-ssr
 *.local
 
+# Optional local ML checkouts (install per README; never commit nested repos)
+.lace_upstream/
+.layoutdm_upstream/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
